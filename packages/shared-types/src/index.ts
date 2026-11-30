@@ -806,6 +806,11 @@ export type CostPreflightCheckResult =
       readonly blockedLedger: ModelCallLedgerRecord;
     };
 
+export interface DispatchReservationIdentity {
+  readonly reservation_id: string;
+  readonly attempt_id: string;
+}
+
 export interface FinalizeModelCallInput {
   readonly project_id: string;
   readonly cost_session_id: string;
@@ -828,6 +833,7 @@ export interface FinalizeModelCallInput {
   readonly outcome: "ALLOWED" | "FAILED_VALIDATION" | "FAILED_PROVIDER";
   readonly error_message?: string | null;
   readonly latency_ms: number;
+  readonly reservation_identity?: DispatchReservationIdentity;
 }
 
 export interface FinalizeModelCallResult {

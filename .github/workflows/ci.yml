@@ -2733,6 +2733,9 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0035_t1_cost_guard_reserve.sql
           psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0035_t1_cost_guard_reserve.sql
           node packages/database/tests/telemetry-cost-guard-reserve.mjs
+          psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0036_t1_dispatch_accounting.sql
+          psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0036_t1_dispatch_accounting.sql
+          node packages/database/tests/telemetry-accounting-visibility.mjs
 
       - name: Execute Full Test Suite
         env:

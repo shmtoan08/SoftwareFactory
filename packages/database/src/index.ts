@@ -185,6 +185,26 @@ const ACTIVE_IN_FLIGHT_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
  * Lease/Event Coordinator, 3D Independent Reviewer Guard, 8-Field Approval Binding & TTL,
  * and Idempotent Atomic CAS Merge + Post-Merge Reconciler (MVP-SPEC-02, MVP-SPEC-03, MVP-SPEC-04).
  */
+/** Trusted dispatch authority used by the in-memory store. Finalize input only identifies the hold. */
+export interface MemoryDispatchAccountingAuthority {
+  readStartedReservation(projectId: string, reservationId: string): {
+    readonly attemptId: string;
+    readonly costSessionId: string;
+    readonly taskId: string;
+    readonly pipelineSessionId: string | null;
+    readonly provider: string;
+    readonly model: string;
+  } | undefined;
+  canConvert(projectId: string, principalId: string): boolean;
+}
+
+interface MemoryAccountingLink {
+  readonly reservationId: string;
+  readonly ledger: ModelCallLedgerRecord;
+  readonly totalsApplied: boolean;
+  readonly convertedAt: string | null;
+}
+
 export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
   private clockFn: () => Date;
   private readonly asyncLocalStorage = new AsyncLocalStorage<RlsSessionContext>();
@@ -193,6 +213,7 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
     readonly undos: Array<() => void>;
     readonly finalizeLocks: Map<string, Promise<void>>;
     readonly releaseFinalizeLocks: Array<() => void>;
+    readonly afterCommit: Array<() => void>;
     readonly createdKeys: WeakMap<Map<unknown, unknown>, Set<unknown>>;
     readonly touchedKeys: WeakMap<Map<unknown, unknown>, Set<unknown>>;
   }>();
@@ -225,6 +246,8 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
   private outboxEvents: Map<string, OutboxEventRecord> = new Map();
   private costSessions: Map<string, CostSessionRecord> = new Map();
   private modelCallLedgers: Map<string, ModelCallLedgerRecord> = new Map();
+  private accountingLinks = new Map<string, MemoryAccountingLink>();
+  private stagedAccountingLinks = new Map<string, MemoryAccountingLink>();
   private pipelineSessions: Map<string, ProductPipelineSessionRecord> = new Map();
   private stage1DiscoveryItems: Map<string, Stage1DiscoveryItemRecord> = new Map();
   private stageArtifacts: Map<string, StageArtifactRecord> = new Map();
@@ -268,8 +291,14 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
     >
   > = new Map();
 
-  constructor(clockFn: () => Date = () => new Date()) {
+  private readonly dispatchAccountingAuthority?: MemoryDispatchAccountingAuthority;
+
+  constructor(
+    clockFn: () => Date = () => new Date(),
+    dispatchAccountingAuthority?: MemoryDispatchAccountingAuthority
+  ) {
     this.clockFn = clockFn;
+    this.dispatchAccountingAuthority = dispatchAccountingAuthority;
   }
 
   public setClock(clockFn: () => Date): void {
@@ -330,13 +359,15 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
     return Boolean(frame.touchedKeys.get(map as unknown as Map<unknown, unknown>)?.has(key));
   }
 
-  private withRollbackBoundarySync<T>(fn: () => T): T {
+  private withRollbackBoundarySync<T>(fn: () => T, independent = false): T {
     const existingFrame = this.txUndoStorage.getStore();
-    if (existingFrame) {
+    if (existingFrame && !independent) {
       const startUndoLen = existingFrame.undos.length;
+      const startCommitLen = existingFrame.afterCommit.length;
       try {
         return fn();
       } catch (error) {
+        existingFrame.afterCommit.length = startCommitLen;
         while (existingFrame.undos.length > startUndoLen) {
           const undo = existingFrame.undos.pop()!;
           try {
@@ -354,11 +385,14 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
       undos: [] as Array<() => void>,
       finalizeLocks: new Map<string, Promise<void>>(),
       releaseFinalizeLocks: [] as Array<() => void>,
+      afterCommit: [] as Array<() => void>,
       createdKeys: new WeakMap<Map<unknown, unknown>, Set<unknown>>(),
       touchedKeys: new WeakMap<Map<unknown, unknown>, Set<unknown>>(),
     };
     try {
-      return this.txUndoStorage.run(frame, fn);
+      const result = this.txUndoStorage.run(frame, fn);
+      for (const apply of frame.afterCommit) apply();
+      return result;
     } catch (error) {
       for (let i = frame.undos.length - 1; i >= 0; i -= 1) {
         try {
@@ -401,13 +435,16 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
       undos: [] as Array<() => void>,
       finalizeLocks: new Map<string, Promise<void>>(),
       releaseFinalizeLocks: [] as Array<() => void>,
+      afterCommit: [] as Array<() => void>,
       createdKeys: new WeakMap<Map<unknown, unknown>, Set<unknown>>(),
       touchedKeys: new WeakMap<Map<unknown, unknown>, Set<unknown>>(),
     };
     try {
-      return await this.asyncLocalStorage.run(session, () =>
+      const result = await this.asyncLocalStorage.run(session, () =>
         this.txUndoStorage.run(frame, fn)
       );
+      for (const apply of frame.afterCommit) apply();
+      return result;
     } catch (error) {
       for (let i = frame.undos.length - 1; i >= 0; i -= 1) {
         try {
@@ -4182,6 +4219,11 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
   public async finalizeModelCallLedger(
     input: FinalizeModelCallInput
   ): Promise<FinalizeModelCallResult> {
+    const enrolled = Object.hasOwn(input, "reservation_identity");
+    const reservation = enrolled ? input.reservation_identity : undefined;
+    if (enrolled && (!reservation?.reservation_id || !reservation.attempt_id)) {
+      throw new PostgresRlsError("23514", "DISPATCH_ACCOUNTING_LINK_INVALID");
+    }
     if (
       !Number.isSafeInteger(input.estimated_input_tokens) ||
       input.estimated_input_tokens < 0 ||
@@ -4236,6 +4278,20 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
             }
           }
 
+          if (reservation) {
+            const started = this.dispatchAccountingAuthority?.readStartedReservation(input.project_id, reservation.reservation_id);
+            if (!started || started.attemptId !== reservation.attempt_id ||
+              started.costSessionId !== input.cost_session_id || started.taskId !== resolvedTaskId ||
+              started.pipelineSessionId !== resolvedPipelineId || started.provider !== input.provider ||
+              started.model !== input.model) {
+              throw new PostgresRlsError("23514", "DISPATCH_ACCOUNTING_LINK_INVALID");
+            }
+            if (this.accountingLinks.has(reservation.reservation_id) ||
+              this.stagedAccountingLinks.has(reservation.reservation_id)) {
+              throw new PostgresRlsError("23505", "DISPATCH_ACCOUNTING_LINK_DUPLICATE");
+            }
+          }
+
           const nowIso = this.clockTimestampIso();
           const evalRes = evaluatePostcallLimits(
             session,
@@ -4250,78 +4306,95 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
             (resolvedTaskId !== null && this.isCreatedInCurrentTx(this.tasks, resolvedTaskId));
           const useTx = (!evalRes.exceeded && input.outcome === "ALLOWED") || hasUncommittedParent;
 
-          let updatedSession: CostSessionRecord = session;
-          if (session.status === "ACTIVE") {
-            updatedSession = {
-              ...session,
-              tokens_used_total: evalRes.nextTokensUsedTotal,
-              cost_used_micro_usd: evalRes.nextCostUsedMicroUsd,
-              status: evalRes.nextStatus,
-              updated_at: nowIso,
-            };
-            if (useTx) {
-              this.setInMap(this.costSessions, session.cost_session_id, updatedSession);
-            } else {
-              this.costSessions.set(session.cost_session_id, updatedSession);
+          const persist = () => {
+            let updatedSession: CostSessionRecord = session;
+            if (session.status === "ACTIVE") {
+              updatedSession = {
+                ...session,
+                tokens_used_total: evalRes.nextTokensUsedTotal,
+                cost_used_micro_usd: evalRes.nextCostUsedMicroUsd,
+                status: evalRes.nextStatus,
+                updated_at: nowIso,
+              };
+              if (useTx || reservation) {
+                this.setInMap(this.costSessions, session.cost_session_id, updatedSession);
+              } else {
+                this.costSessions.set(session.cost_session_id, updatedSession);
+              }
             }
-          }
 
-          const status: ModelCallStatus = evalRes.exceeded ? "BLOCKED_POSTCALL" : input.outcome;
-          const errorMessage = evalRes.exceeded
-            ? input.error_message && input.outcome !== "ALLOWED"
-              ? `${evalRes.exceeded.reason}; upstream error: ${input.error_message}`
-              : evalRes.exceeded.reason
-            : input.error_message ?? null;
-          const ledger: ModelCallLedgerRecord = {
-            call_id: randomUUID(),
-            project_id: input.project_id,
-            cost_session_id: input.cost_session_id,
-            pipeline_session_id: resolvedPipelineId,
-            task_id: resolvedTaskId,
-            stage: input.stage,
-            provider: input.provider,
-            model: input.model,
-            prompt_id: input.prompt_id,
-            prompt_version: input.prompt_version,
-            prompt_sha256: input.prompt_sha256,
-            request_sha256: input.request_sha256,
-            estimated_input_tokens: input.estimated_input_tokens,
-            reserved_output_tokens: input.reserved_output_tokens,
-            actual_input_tokens: input.actual_input_tokens,
-            actual_output_tokens: input.actual_output_tokens,
-            actual_total_tokens: actualTotalTokens,
-            estimated_cost_micro_usd: input.estimated_cost_micro_usd,
-            actual_cost_micro_usd: input.actual_cost_micro_usd,
-            status,
-            usage_estimated: Boolean(input.usage_estimated),
-            block_reason: evalRes.exceeded
-              ? `${evalRes.exceeded.limitScope}: ${evalRes.exceeded.reason}`
-              : null,
-            error_message: errorMessage,
-            latency_ms: Math.max(0, Math.trunc(input.latency_ms)),
-            created_at: nowIso,
+            const status: ModelCallStatus = evalRes.exceeded ? "BLOCKED_POSTCALL" : input.outcome;
+            const errorMessage = evalRes.exceeded
+              ? input.error_message && input.outcome !== "ALLOWED"
+                ? `${evalRes.exceeded.reason}; upstream error: ${input.error_message}`
+                : evalRes.exceeded.reason
+              : input.error_message ?? null;
+            const ledger: ModelCallLedgerRecord = {
+              call_id: randomUUID(),
+              project_id: input.project_id,
+              cost_session_id: input.cost_session_id,
+              pipeline_session_id: resolvedPipelineId,
+              task_id: resolvedTaskId,
+              stage: input.stage,
+              provider: input.provider,
+              model: input.model,
+              prompt_id: input.prompt_id,
+              prompt_version: input.prompt_version,
+              prompt_sha256: input.prompt_sha256,
+              request_sha256: input.request_sha256,
+              estimated_input_tokens: input.estimated_input_tokens,
+              reserved_output_tokens: input.reserved_output_tokens,
+              actual_input_tokens: input.actual_input_tokens,
+              actual_output_tokens: input.actual_output_tokens,
+              actual_total_tokens: actualTotalTokens,
+              estimated_cost_micro_usd: input.estimated_cost_micro_usd,
+              actual_cost_micro_usd: input.actual_cost_micro_usd,
+              status,
+              usage_estimated: Boolean(input.usage_estimated),
+              block_reason: evalRes.exceeded
+                ? `${evalRes.exceeded.limitScope}: ${evalRes.exceeded.reason}`
+                : null,
+              error_message: errorMessage,
+              latency_ms: Math.max(0, Math.trunc(input.latency_ms)),
+              created_at: nowIso,
+            };
+            if (useTx || reservation) {
+              this.setInMap(this.modelCallLedgers, ledger.call_id, ledger);
+            } else {
+              this.modelCallLedgers.set(ledger.call_id, ledger);
+            }
+
+            if (reservation) {
+              const link = {
+                reservationId: reservation.reservation_id,
+                ledger,
+                totalsApplied: session.status === "ACTIVE",
+                convertedAt: null,
+              };
+              this.setInMap(this.stagedAccountingLinks, reservation.reservation_id, link);
+              this.txUndoStorage.getStore()!.afterCommit.push(() => {
+                this.accountingLinks.set(link.reservationId, link);
+                this.stagedAccountingLinks.delete(link.reservationId);
+              });
+            }
+
+            this.evaluatePostSpendBudgetPauseSync({
+              project_id: input.project_id,
+              task_id: resolvedTaskId,
+              persistDirectly: !reservation && !useTx && !this.hasUncommittedBudgetParent(input.project_id, resolvedTaskId),
+              nowIso,
+            });
+
+            return {
+              allowed: !evalRes.exceeded,
+              ...(evalRes.exceeded
+                ? { limitScope: evalRes.exceeded.limitScope, reason: evalRes.exceeded.reason }
+                : {}),
+              session: { ...updatedSession },
+              ledger: { ...ledger },
+            };
           };
-          if (useTx) {
-            this.setInMap(this.modelCallLedgers, ledger.call_id, ledger);
-          } else {
-            this.modelCallLedgers.set(ledger.call_id, ledger);
-          }
-
-          this.evaluatePostSpendBudgetPauseSync({
-            project_id: input.project_id,
-            task_id: resolvedTaskId,
-            persistDirectly: !useTx && !this.hasUncommittedBudgetParent(input.project_id, resolvedTaskId),
-            nowIso,
-          });
-
-          return {
-            allowed: !evalRes.exceeded,
-            ...(evalRes.exceeded
-              ? { limitScope: evalRes.exceeded.limitScope, reason: evalRes.exceeded.reason }
-              : {}),
-            session: { ...updatedSession },
-            ledger: { ...ledger },
-          };
+          return reservation ? this.withRollbackBoundarySync(persist, !useTx) : persist();
         })
       );
     };
@@ -4337,6 +4410,65 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
       },
       run
     );
+  }
+
+  public async convertDispatchAccounting(
+    projectId: string,
+    reservationId: string
+  ): Promise<"unlinked" | "already_converted" | "converted"> {
+    const scope = this.getCurrentRlsSession();
+    if (scope.currentProjectId !== projectId || !scope.currentPrincipalId ||
+      !this.dispatchAccountingAuthority?.canConvert(projectId, scope.currentPrincipalId)) {
+      throw new PostgresRlsError("42501", "DISPATCH_AUTHORITY_DENIED");
+    }
+    // As in PostgreSQL, a staged link remains invisible and must not wait.
+    if (!this.accountingLinks.has(reservationId)) return "unlinked";
+    const reservation = this.dispatchAccountingAuthority.readStartedReservation(projectId, reservationId);
+    if (!reservation) return "unlinked";
+
+    const sessionId = reservation.costSessionId;
+    const run = async () => {
+      await this.lockFinalizeSession(sessionId);
+      return this.withSerializedLock(`cost-session:${sessionId}`, () => {
+        const link = this.accountingLinks.get(reservationId);
+        if (!link || link.ledger.project_id !== projectId) return "unlinked";
+        if (link.ledger.cost_session_id !== sessionId) {
+          throw new PostgresRlsError("23514", "DISPATCH_ACCOUNTING_LINK_INVALID");
+        }
+        if (link.convertedAt !== null) return "already_converted";
+
+        const ledger = this.modelCallLedgers.get(link.ledger.call_id);
+        const session = this.costSessions.get(link.ledger.cost_session_id);
+        if (!ledger || !session || session.project_id !== projectId) {
+          throw new PostgresRlsError("23514", "DISPATCH_ACCOUNTING_LINK_INVALID");
+        }
+        const tokens = session.tokens_used_total + (link.totalsApplied ? 0 : ledger.actual_total_tokens);
+        const cost = session.cost_used_micro_usd + (link.totalsApplied ? 0 : ledger.actual_cost_micro_usd);
+        let bookedTokens = 0n;
+        let bookedCost = 0n;
+        for (const other of this.accountingLinks.values()) {
+          if (other.ledger.cost_session_id !== session.cost_session_id ||
+            (other.convertedAt === null && other.reservationId !== reservationId)) continue;
+          bookedTokens += BigInt(other.ledger.actual_total_tokens);
+          bookedCost += BigInt(other.ledger.actual_cost_micro_usd);
+        }
+        if (!Number.isSafeInteger(tokens) || !Number.isSafeInteger(cost) ||
+          BigInt(tokens) < bookedTokens || BigInt(cost) < bookedCost) {
+          throw new PostgresRlsError("23514", "DISPATCH_ACCOUNTING_TOTALS_INCOMPLETE");
+        }
+        const convertedAt = this.clockTimestampIso();
+        if (!link.totalsApplied) {
+          this.setInMap(this.costSessions, session.cost_session_id, {
+            ...session,
+            tokens_used_total: tokens,
+            cost_used_micro_usd: cost,
+          });
+        }
+        this.setInMap(this.accountingLinks, reservationId, { ...link, convertedAt });
+        return "converted";
+      });
+    };
+    return this.txUndoStorage.getStore() ? run() : this.withRlsTransaction(scope, run);
   }
 
   public createProductPipelineSession(

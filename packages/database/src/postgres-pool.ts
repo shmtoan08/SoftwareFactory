@@ -6034,7 +6034,24 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
       throw new RangeError("actual_total_tokens exceeds JavaScript safe integer range");
     }
 
-    const executeLockedFinalize = async (useNoWait: boolean): Promise<FinalizeModelCallResult> => {
+    const enrolled = Object.hasOwn(input, "reservation_identity");
+    const reservation = enrolled ? input.reservation_identity : undefined;
+    if (enrolled && (!reservation || !reservation.reservation_id || !reservation.attempt_id)) {
+      throw new PostgresRlsError("23514", "DISPATCH_RESERVATION_INVALID");
+    }
+    const captureSnapshot = async (): Promise<string> => {
+      const result = await this.pool.queryInActiveTx("SELECT txid_current_snapshot()::text AS snapshot;");
+      const snapshot = result.rows[0]?.snapshot;
+      if (typeof snapshot !== "string") {
+        throw new PostgresRlsError("23514", "DISPATCH_ACCOUNTING_SNAPSHOT_INVALID");
+      }
+      return snapshot;
+    };
+
+    const executeLockedFinalize = async (
+      useNoWait: boolean,
+      snapshot?: string
+    ): Promise<FinalizeModelCallResult> => {
       const lockClause = useNoWait ? "FOR UPDATE NOWAIT" : "FOR UPDATE";
       const scopeProbe = await this.pool.queryInActiveTx("SELECT task_id FROM model_cost_sessions WHERE cost_session_id = $1::uuid AND project_id = $2::uuid;", [input.cost_session_id, input.project_id]);
       const budgetTaskId = input.task_id ?? (scopeProbe.rows[0]?.task_id ? String(scopeProbe.rows[0].task_id) : null);
@@ -6114,8 +6131,7 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
         : input.error_message ?? null;
       const callId = randomUUID();
 
-      const ledgerRes = await this.pool.queryInActiveTx(
-        `INSERT INTO model_call_ledgers (
+      const insertLedger = `INSERT INTO model_call_ledgers (
           call_id, project_id, cost_session_id, pipeline_session_id, task_id,
           stage, provider, model, prompt_id, prompt_version, prompt_sha256, request_sha256,
           estimated_input_tokens, reserved_output_tokens,
@@ -6129,8 +6145,8 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
           $15::integer, $16::integer, $17::integer,
           $18::bigint, $19::bigint,
           $20::text, $21::boolean, $22::text, $23::text, $24::integer
-        ) RETURNING *;`,
-        [
+        ) RETURNING *`;
+      const ledgerParams = [
           callId,
           input.project_id,
           input.cost_session_id,
@@ -6155,8 +6171,25 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
           blockReason,
           errorMessage,
           Math.max(0, Math.trunc(input.latency_ms)),
-        ]
-      );
+      ];
+      const linkParams = reservation
+        ? [reservation.reservation_id, reservation.attempt_id, session.status === "ACTIVE", snapshot]
+        : undefined;
+      const ledgerRes = linkParams && !useNoWait
+        ? await this.pool.queryInActiveTx(
+            `WITH inserted AS (${insertLedger})
+             SELECT inserted.*, telemetry.link_dispatch_accounting(
+               $25::uuid, $26::uuid, inserted.call_id, $27::boolean, $28::txid_snapshot
+             ) AS accounting_link FROM inserted;`,
+            [...ledgerParams, ...linkParams]
+          )
+        : await this.pool.queryInActiveTx(`${insertLedger};`, ledgerParams);
+      if (linkParams && useNoWait) {
+        await this.pool.queryInActiveTx(
+          "SELECT telemetry.link_dispatch_accounting($1::uuid,$2::uuid,$3::uuid,$4::boolean,$5::txid_snapshot);",
+          [linkParams[0], linkParams[1], callId, linkParams[2], linkParams[3]]
+        );
+      }
       const ledger = mapModelCallLedgerRow(ledgerRes.rows[0]!);
       await this.evaluatePostSpendBudgetPauseSql({
         project_id: input.project_id,
@@ -6172,9 +6205,10 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
       };
     };
 
+    let outerSnapshot: string | undefined;
     const runInCurrentTx = async (): Promise<FinalizeModelCallResult> => {
       try {
-        return await executeLockedFinalize(false);
+        return await executeLockedFinalize(false, outerSnapshot ?? (enrolled ? await captureSnapshot() : undefined));
       } catch (error) {
         mapPgError(error);
       }
@@ -6197,6 +6231,7 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
     // FAILED_* / EXHAUSTED writes use an autonomous TX with FOR UPDATE NOWAIT and parent FK checks.
     const fallbackSentinel = new Error("AUTONOMOUS_TX_FALLBACK");
     try {
+      if (enrolled) outerSnapshot = await captureSnapshot();
       const probeRes = await this.pool.queryInActiveTx(
         `SELECT * FROM model_cost_sessions
          WHERE cost_session_id = $1::uuid AND project_id = $2::uuid;`,
@@ -6221,6 +6256,7 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
 
       try {
         return await this.pool.runAutonomousRlsTransaction(active, async () => {
+          const autonomousSnapshot = enrolled ? await captureSnapshot() : undefined;
           const sessCheck = await this.pool.queryInActiveTx(
             `SELECT * FROM model_cost_sessions
              WHERE cost_session_id = $1::uuid AND project_id = $2::uuid
@@ -6257,7 +6293,7 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
             }
           }
           try {
-            return await executeLockedFinalize(true);
+            return await executeLockedFinalize(true, autonomousSnapshot);
           } catch (lockErr) {
             if (lockErr instanceof PostgresQueryError && lockErr.sqlState === "55P03") {
               throw fallbackSentinel;

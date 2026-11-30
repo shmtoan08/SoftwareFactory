@@ -44,3 +44,85 @@ charge alongside its open hold until 1b provides the accounting link.
 - E2 explicitly decides how to handle auto-pause when Reserve is the rejecting gate.
 - E2 proves the executor carries the exact server-issued reservation for its attempt.
 - SQL and TypeScript both write `BLOCKED_PREFLIGHT`. Keep the 1a whole-row parity test as the regression guard against format drift.
+
+## E1 accounting links and conversion (Issue #23)
+
+Migration 0036 records an exact reservation-to-ledger accounting link. The link records whether finalize applied totals under its existing ACTIVE guard. Conversion retires the hold and adds the linked ledger's actuals only if that flag is false. It preserves the session status and does not write a terminal or settlement record. Recovery retries a pending linked conversion, skips a committed conversion, and leaves an unlinked hold in place. ACTIVE finalize temporarily over-counts while its hold remains open.
+
+The conversion owner is NOLOGIN and uses only column-level UPDATE of the two session totals. Conversion takes the cost-session row lock shared with Reserve and finalize, at READ COMMITTED, even when the conversion has no delta. It checks the token and cost lower bounds independently against converted links including the current link. When no pending link remains, it checks the same two bounds against all linked ledgers. A deficit raises and rolls back. A pending link can conceal a deficit until conversion, and independent surplus can mask a deficit. A link that never converts never participates in the converted lower bound.
+
+### Contract interpretation and capability
+
+The link is an accounting record written by the non-login function owner under the interpretation of lines 56–58 below. The code-derived totals flag is not an actor, timestamp or digest under this interpretation. It is a necessary input for conversion, with the hash/snapshot and totals limits described below.
+
+> Only a dedicated non-login function owner and a private authenticated dispatch service role may create records. `app_runtime`, workers, agents, browser clients, observer transport and worker bearer tokens receive no journal grants.
+>
+> Project binding derives from a service-principal registry and authenticated server context. Client-set RLS GUCs are insufficient; membership in `app_runtime` invalidates dispatch authority.
+>
+> All writer functions use fixed `search_path=pg_catalog`, fully qualified objects, bounded typed parameters, no dynamic SQL and no caller-supplied actor/timestamp/digest.
+
+The conversion caller uses a separate `accounting` registry capability. Migration 0036 preserves `ingest`, `read`, `operator`, and `dispatch`, and provisions no registration. The owner conditions cover attempt identity, commit before send, Cost Guard reservations, unknown outcomes and terminal evidence, retries/streaming/fallback, two-layer route enforcement, database idempotency, retention by evidence type, fail-closed errors, and provider-free acceptance. The capability change preserves registry-derived project binding in §4. Production registration requires a separate decision. [Owner conditions](https://github.com/shmtoan08/SoftwareFactory/issues/23#issuecomment-7040509221) · [Capability decision](https://github.com/shmtoan08/SoftwareFactory/issues/23#issuecomment-7237260287)
+
+### Arithmetic examples
+
+For budget 10, reserve three holds of value 1 while ACTIVE. Finalize actuals 11, 2, 3, with flags true, false, false. Each cell lists totals / converted lower bound after the step. The arithmetic applies independently to tokens and cost.
+
+| Order | First | Second | Last |
+| --- | ---: | ---: | ---: |
+| 1,2,3 | 11/11 | 13/13 | 16/16 |
+| 1,3,2 | 11/11 | 14/14 | 16/16 |
+| 2,1,3 | 13/2 | 13/13 | 16/16 |
+| 2,3,1 | 13/2 | 16/5 | 16/16 |
+| 3,1,2 | 14/3 | 14/14 | 16/16 |
+| 3,2,1 | 14/3 | 16/5 | 16/16 |
+
+Checking all links before the last conversion would have rejected every first step in this example. Further cases illustrate limits and concurrency:
+
+| Case | Result |
+| --- | --- |
+| One ACTIVE ledger, actual 7 and flag true | Totals remain 7, hold retires |
+| One EXHAUSTED ledger, actual 7 and flag false | Totals increase by 7, status stays EXHAUSTED |
+| Wrong true, actuals (2,2), totals (11,1) or (1,11) | The deficient dimension raises |
+| X already applied for 11, Y incorrectly marked true for 2 | Either order reaches the same final deficit, 11 < 13; the last attempted conversion raises |
+| Concurrent final X/Y conversions | The session lock orders them. The second observes the first committed conversion and performs the completion check |
+| Wrong false for an already-applied ledger of 2 | Adds 2 again; repeat conversion does not add more |
+| Surplus of 2 from an unrelated ledger offsets a deficit of 2 | The aggregate check can pass; it does not prove per-attempt attribution |
+
+### Transaction assumptions
+
+| ID | Assumption or observed limit |
+| --- | --- |
+| A1 | Existing ACTIVE guard determines whether totals were applied. [PG finalize](../../../../packages/database/src/postgres-pool.ts) |
+| A2 | TX_outer reuses the connection and queues individual SQL statements. The enrolled outer path places ledger and link in one CTE. Probe 99 through a prototype CTE yielded one ledger and its link on PG16.16/17.12. |
+| A3 | The link checks the exact call_id using XID equality or invisibility in the pinned snapshot. This is limited by A15 and the explicit SQL caller trust boundary. |
+| A4 | The attempt and ledger satisfy project, session, task, pipeline, provider and model consistency. Equal values can occur in multiple attempts, so this is a necessary check. |
+| A5 | Session xmin is excluded from flag verification. A true flag is checked only against session totals and then accounting bounds. |
+| A6 | The conversion reads exact ledger actuals and uses a separate database owner. [Migration](../../../../packages/database/migrations/0036_t1_dispatch_accounting.sql) |
+| A7 | The finalize implementation generates the call_id. There is no input field for it. |
+| A8 | READ COMMITTED snapshots can change between statements. Probes 70′/73 preserved the pinned value through a SECURITY DEFINER call, even after an intervening commit on PG16.16/17.12. |
+| A9 | The autonomous path owns a different connection. Probe 101 observed distinct backend PIDs and preserved the autonomous ledger after caller rollback on PG16.16/17.12. |
+| A10 | The ledger tuple XID is expanded into the relevant epoch before comparing against 64-bit transaction IDs. |
+| A11 | The snapshot input is typed and held fixed by finalize. The function bounds its xmax against the current snapshot. The future-snapshot probe rejected the input on both PG versions. |
+| A12 | Snapshot capture precedes the finalize writes on the corresponding transaction path. |
+| A13 | XID equality handles an outer transaction with an assigned XID, but accepts ledgers it inserted on either side of snapshot capture. Probes 80 and 84 observed this on both versions. |
+| A14 | Savepoint acceptance depends on the schedule. The atomic unit is the ledger/link pair. Rollback of its enclosing savepoint removes both. With a committed autonomous transaction, caller rollback preserves both. |
+| A15 | With a ledger inserted by the same transaction before capture, the database cannot distinguish it from this finalize's ledger. The system call site supplies the new ID. |
+| A16 | Totals are outside the ledger/link rollback unit. Probe 100 left totals 7 with zero ledgers and links. Probe 103 reproduced totals 7 with zero ledgers through the ordinary finalizer. The surplus does not self-heal in E1. |
+
+“Với ledger do cùng giao dịch ghi trước điểm chụp, lớp DB không phân biệt được ledger của finalize này; phần chặn là kỷ luật định danh và điểm gọi trong code hệ thống.”
+
+`app_runtime` can call the link function directly with a chosen call_id. A matching foreign ledger committed after snapshot capture can pass the snapshot and consistency checks. A wrongly selected earlier ledger in the same transaction can also pass. The application relies on disciplined call sites and generated call_id, plus reservation validity and uniqueness. Conversion and the completion check do not verify that attribution.
+
+E2 must revisit these two trust limits with a real caller, avoid rolling back a savepoint inserted between finalize writes, and decide if totals and the ledger/link pair need one statement. Reserve already rejects non-ACTIVE sessions with SESSION_EXHAUSTED (0035). E2 must settle how that guard, conversion of previously admitted holds, and CLOSED interact. Conversion and the completion check are required before treating a session as stable.
+
+An accounting link is visible to recovery only after the finalize transaction commits. The memory store retains staged entries for uniqueness and publishes them at commit. Its rollback clears the staged entry. PostgreSQL checks link existence under READ COMMITTED before taking the cost-session lock, then rechecks the link after acquiring that lock. Conversion observing an uncommitted finalize returns `unlinked` and may retry after commit. A rolled-back finalize remains unlinked.
+
+In the integrated outer-finalize rollback matrix, PG16.16 and PG17.12 observed acceptance in nine cells and rejection for the pre-written savepoint with an intervening commit. All ten cells on each version met the rollback assertions. This records the observed schedule and is not an acceptance/rejection rule. The integrated 100′ case left 0 ledgers, 0 links and 1 unit of each session total before the enclosing transaction rolled back.
+
+### Finalize and conversion ordering
+
+Memory previously serialized conversions in a queue separate from the transaction-duration finalize queue. A conversion for a committed link could therefore complete during another finalize on the same session. Conversion now uses the same cost-session queue as finalize. As in PostgreSQL, a committed-presence and routing lookup selects the session. The conversion state, ledger actuals, totals, and completion check are read under that session's lock. An uncommitted link remains unavailable to recovery.
+
+The owner transaction retains the lock until commit publication or rollback undo has completed. Reentrant calls reuse the owner's lock before acquiring the per-call lock. Conversion has no independent waiter timeout. The E2 caller must give the owning transaction a deadline and settle that transaction when the deadline expires.
+
+In C2, a waiting conversion of the committed 11-unit link sees totals 17 after the ACTIVE writer commits another 6 units. That new link is pending and does not count toward converted totals. In C3, two waiting six-unit conversions see the writer's newly committed four-unit link as pending. Totals reach 12 after the two conversions, then 16 when the four-unit link converts and the completion check applies.
