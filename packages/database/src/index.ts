@@ -1,3 +1,4 @@
+import type { DispatchSettlementIdentity, DispatchVerificationEvidence } from "./dispatch-settlement.ts";
 import { assertPendingApprovalsInput, comparePendingApprovals, pendingApprovalBoundary, pendingApprovalItem,
   type PendingApprovalItem, type PendingApprovalsReadInput, type PendingApprovalsReadRows } from "./pending-approvals-read-projection.ts";
 export * from "./pending-approvals-read-projection.ts";
@@ -196,6 +197,9 @@ export interface MemoryDispatchAccountingAuthority {
     readonly model: string;
   } | undefined;
   canConvert(projectId: string, principalId: string): boolean;
+  canSettle?(projectId: string, principalId: string): boolean;
+  /** Looks up durable invocation evidence via the same-project settlement's exact call ID. */
+  readSettlementInvocation?(projectId: string, callId: string): Pick<DispatchVerificationEvidence, "key_version" | "prompt_id" | "prompt_version" | "prompt_hmac_ref"> | undefined;
 }
 
 interface MemoryAccountingLink {
@@ -246,6 +250,15 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
   private outboxEvents: Map<string, OutboxEventRecord> = new Map();
   private costSessions: Map<string, CostSessionRecord> = new Map();
   private modelCallLedgers: Map<string, ModelCallLedgerRecord> = new Map();
+  private readonly dispatchVerifications = new Map<string, {
+    readonly identity: DispatchSettlementIdentity;
+    readonly keyVersion: string;
+    readonly verifiedAt: string;
+  }>();
+  private readonly dispatchTerminals = new Map<string, {
+    readonly identity: DispatchSettlementIdentity;
+    readonly recordedAt: string;
+  }>();
   private accountingLinks = new Map<string, MemoryAccountingLink>();
   private stagedAccountingLinks = new Map<string, MemoryAccountingLink>();
   private pipelineSessions: Map<string, ProductPipelineSessionRecord> = new Map();
@@ -4471,6 +4484,112 @@ export class SoftwareFactoryControlPlaneStore implements ControlPlaneStore {
     return this.txUndoStorage.getStore() ? run() : this.withRlsTransaction(scope, run);
   }
 
+  private async withDispatchSettlementEvidence<T>(
+    projectId: string, reservationId: string, attemptId: string,
+    consume: (identity: DispatchSettlementIdentity, evidence: DispatchVerificationEvidence) => T,
+    checkReplay = false
+  ): Promise<T> {
+    const scope = this.getCurrentRlsSession();
+    const authority = this.dispatchAccountingAuthority;
+    if (scope.currentProjectId !== projectId || !scope.currentPrincipalId ||
+      !authority?.canSettle?.(projectId, scope.currentPrincipalId)) {
+      throw new PostgresRlsError("42501", "DISPATCH_AUTHORITY_DENIED");
+    }
+    const pending = () => new PostgresRlsError("23514", "DISPATCH_SETTLEMENT_PENDING");
+    const reservation = authority.readStartedReservation(projectId, reservationId);
+    if (!reservation || reservation.attemptId !== attemptId || !this.accountingLinks.has(reservationId)) {
+      const previous = checkReplay ? this.dispatchTerminals.get(`${projectId}:${attemptId}`) : undefined;
+      if (previous && previous.identity.reservationId !== reservationId) {
+        throw new PostgresRlsError("23505", "DISPATCH_BINDING_CONFLICT");
+      }
+      throw pending();
+    }
+
+    const run = async () => {
+      await this.lockFinalizeSession(reservation.costSessionId);
+      const link = this.accountingLinks.get(reservationId);
+      if (!link || link.convertedAt === null) throw pending();
+
+      const ledger = this.modelCallLedgers.get(link.ledger.call_id);
+      if (!ledger || ledger.project_id !== projectId || ledger.cost_session_id !== reservation.costSessionId ||
+        ledger.task_id !== reservation.taskId || ledger.pipeline_session_id !== reservation.pipelineSessionId ||
+        ledger.provider !== reservation.provider || ledger.model !== reservation.model ||
+        ledger.status === "BLOCKED_PREFLIGHT") {
+        throw pending();
+      }
+
+      const invocation = authority.readSettlementInvocation?.(projectId, ledger.call_id);
+      if (!invocation || !/^[0-9a-f]{64}$/.test(invocation.prompt_hmac_ref) ||
+        invocation.prompt_id !== ledger.prompt_id || invocation.prompt_version !== ledger.prompt_version ||
+        Buffer.byteLength(invocation.key_version) < 1 || Buffer.byteLength(invocation.key_version) > 128) {
+        throw pending();
+      }
+      return consume(
+        { projectId, reservationId, attemptId, callId: ledger.call_id },
+        {
+          prompt_sha256: ledger.prompt_sha256,
+          key_version: invocation.key_version,
+          prompt_id: invocation.prompt_id,
+          prompt_version: invocation.prompt_version,
+          prompt_hmac_ref: invocation.prompt_hmac_ref,
+        }
+      );
+    };
+    return this.txUndoStorage.getStore() ? run() : this.withRlsTransaction(scope, run);
+  }
+
+  public readEvidence(identity: DispatchSettlementIdentity): Promise<DispatchVerificationEvidence> {
+    return this.withDispatchSettlementEvidence(identity.projectId, identity.reservationId, identity.attemptId,
+      (binding, evidence) => {
+        if (binding.callId !== identity.callId) {
+          throw new PostgresRlsError("23514", "DISPATCH_SETTLEMENT_PENDING");
+        }
+        return evidence;
+      });
+  }
+
+  public recordVerification(identity: DispatchSettlementIdentity): Promise<void> {
+    return this.withDispatchSettlementEvidence(identity.projectId, identity.reservationId, identity.attemptId,
+      (binding, evidence) => {
+        if (binding.callId !== identity.callId) {
+          throw new PostgresRlsError("23514", "DISPATCH_SETTLEMENT_PENDING");
+        }
+        const previous = this.dispatchVerifications.get(binding.reservationId);
+        if (previous) {
+          if (previous.identity.callId !== binding.callId || previous.identity.attemptId !== binding.attemptId ||
+            previous.identity.projectId !== binding.projectId || previous.keyVersion !== evidence.key_version) {
+            throw new PostgresRlsError("23505", "DISPATCH_BINDING_CONFLICT");
+          }
+          return;
+        }
+        this.setInMap(this.dispatchVerifications, binding.reservationId, {
+          identity: binding, keyVersion: evidence.key_version, verifiedAt: this.clockTimestampIso(),
+        });
+      });
+  }
+
+  public settle(reservationId: string, attemptId: string): Promise<string> {
+    const projectId = this.getCurrentRlsSession().currentProjectId ?? "";
+    return this.withDispatchSettlementEvidence(projectId, reservationId, attemptId, (identity, evidence) => {
+      const verification = this.dispatchVerifications.get(reservationId);
+      if (!verification || verification.identity.callId !== identity.callId ||
+        verification.identity.attemptId !== attemptId || verification.identity.projectId !== projectId ||
+        verification.keyVersion !== evidence.key_version) {
+        throw new PostgresRlsError("23514", "DISPATCH_SETTLEMENT_PENDING");
+      }
+      const key = `${projectId}:${attemptId}`;
+      const terminal = this.dispatchTerminals.get(key);
+      if (terminal) {
+        if (terminal.identity.callId !== identity.callId || terminal.identity.reservationId !== reservationId) {
+          throw new PostgresRlsError("23505", "DISPATCH_BINDING_CONFLICT");
+        }
+      } else {
+        this.setInMap(this.dispatchTerminals, key, { identity, recordedAt: this.clockTimestampIso() });
+      }
+      return identity.callId;
+    }, true);
+  }
+
   public createProductPipelineSession(
     input: CreateProductPipelineSessionInput
   ): ProductPipelineSessionRecord {
@@ -7757,3 +7876,4 @@ export function createControlPlaneStoreFromEnv(
 }
 
 export * from "./telemetry-delivery.ts";
+export * from "./dispatch-settlement.ts";

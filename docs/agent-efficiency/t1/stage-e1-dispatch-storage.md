@@ -126,3 +126,13 @@ Memory previously serialized conversions in a queue separate from the transactio
 The owner transaction retains the lock until commit publication or rollback undo has completed. Reentrant calls reuse the owner's lock before acquiring the per-call lock. Conversion has no independent waiter timeout. The E2 caller must give the owning transaction a deadline and settle that transaction when the deadline expires.
 
 In C2, a waiting conversion of the committed 11-unit link sees totals 17 after the ACTIVE writer commits another 6 units. That new link is pending and does not count toward converted totals. In C3, two waiting six-unit conversions see the writer's newly committed four-unit link as pending. Totals reach 12 after the two conversions, then 16 when the four-unit link converts and the completion check applies.
+
+## Step 2 — verified settlement
+
+Migration 0037 binds the dispatch terminal event to the existing exact ledger ID in the journal transaction. The writer requires the original start, a converted accounting link, an eligible finalized ledger, and a verification certificate for that same project, reservation, attempt, ledger and invocation key version. Replay resolves to the original ledger receipt. Keys and environment configuration remain in service memory. The service checks the existing v1 HMAC before recording a certificate. The certificate stores exact IDs, the invocation key version and a database timestamp.
+
+The private verifier reader returns five fields from the ledger and the linked invocation. It joins legacy settlements by both project and ledger ID. The existing unique index covers that pair. The legacy FK checks the ledger call ID alone, so an unrelated project can have a row for that call ID. E2 must review this schema property before production composition.
+
+The v1 HMAC can be identical across attempts using the same template and key context. Exact IDs, the converted link and the existing uniqueness constraints carry attempt attribution. The writer requires both the link and the separate verification certificate. A service login authorized to issue certificates can call that function directly. Verification before issuing a certificate is a trust condition on the dispatch service principal. An attempt-scoped HMAC would require a separate contract amendment.
+
+The ledger trigger protects the fingerprint, exact ledger identity and recorded actuals against UPDATE. A superuser can bypass enforcement with session replication settings, and a table owner can disable or drop the trigger. This is a known trust limit like the 75′ and 84′ limits. E2 must revisit it with the operational trust model. Changes to that model require an owner decision.

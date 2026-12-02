@@ -8652,9 +8652,28 @@ ORDER BY t.updated_at DESC,t.task_id DESC;`;
 /** Dedicated telemetry service connection. Never joins an app_runtime transaction.
  * Server-internal primitive; SQL role ACLs remain the authority boundary.
  */
-export async function withTelemetryServiceTransaction<T>(
-  config: PostgresPoolConfig, projectId: string, signal: AbortSignal,
-  fn: (query: <R extends Record<string, unknown> = Record<string, unknown>>(sql: string, params?: readonly unknown[]) => Promise<PostgresQueryResult<R>>) => Promise<T>
+export function withTelemetryServiceTransaction<T>(
+  config: PostgresPoolConfig, projectId: string, signal: AbortSignal, fn: TelemetryServiceOperation<T>
+): Promise<T> {
+  return withPrivateTelemetryTransaction(config, signal, "telemetry_ingestor", async query => {
+    await query("SELECT telemetry.assert_ingestor($1::uuid);", [projectId]);
+    return fn(query);
+  });
+}
+
+type TelemetryServiceOperation<T> = (query: <R extends Record<string, unknown> = Record<string, unknown>>(
+  sql: string, params?: readonly unknown[]
+) => Promise<PostgresQueryResult<R>>) => Promise<T>;
+
+export function withDispatchSettlementTransaction<T>(
+  config: PostgresPoolConfig, signal: AbortSignal, fn: TelemetryServiceOperation<T>
+): Promise<T> {
+  return withPrivateTelemetryTransaction(config, signal, "telemetry_dispatch_writer", fn);
+}
+
+async function withPrivateTelemetryTransaction<T>(
+  config: PostgresPoolConfig, signal: AbortSignal,
+  role: "telemetry_ingestor" | "telemetry_dispatch_writer", fn: TelemetryServiceOperation<T>
 ): Promise<T> {
   let conn: PooledPgConnection | undefined;
   const deadline = Date.now() + 2000;
@@ -8667,16 +8686,28 @@ export async function withTelemetryServiceTransaction<T>(
     conn = await PooledPgConnection.connect({ ...config, maxRecvBufferBytes: 1024 * 1024,
       connectTimeoutMs: 500, queryTimeoutMs: 2000, socketTimeoutMs: 2000 }, deadline);
     if (signal.aborted || expired || Date.now() >= deadline) throw new Error("aborted");
-    await conn.simpleQuery("BEGIN; SET LOCAL ROLE telemetry_ingestor; SET LOCAL statement_timeout='2000ms'; SET LOCAL lock_timeout='50ms';");
-    await conn.query("SELECT telemetry.assert_ingestor($1::uuid);", [projectId]);
+    const authorization = role === "telemetry_ingestor"
+      ? "SET LOCAL ROLE telemetry_ingestor;"
+      : "SET LOCAL ROLE telemetry_dispatch_writer;";
+    await conn.simpleQuery(`BEGIN; ${authorization} SET LOCAL statement_timeout='2000ms'; SET LOCAL lock_timeout='50ms';`);
     const result = await fn((sql, params = []) => conn!.query(sql, params));
     if (signal.aborted || expired || Date.now() >= deadline) throw new Error("aborted");
     await conn.simpleQuery("COMMIT;");
     return result;
-  } catch {
+  } catch (error) {
     // Destroy, rather than wait for rollback behind a blocked wire operation.
     // A COMMIT acknowledgement loss remains uncertain and is safe to replay by ID.
     abort();
+    if (role === "telemetry_dispatch_writer") {
+      if (error instanceof PostgresQueryError) {
+        switch (error.sqlState) {
+          case "42501": throw new Error("DISPATCH_AUTHORITY_DENIED");
+          case "23505": throw new Error("DISPATCH_BINDING_CONFLICT");
+          case "23514": throw new Error("DISPATCH_SETTLEMENT_PENDING");
+        }
+      }
+      throw new Error("DISPATCH_STORE_UNAVAILABLE");
+    }
     throw new Error("Telemetry database operation unavailable");
   } finally {
     clearTimeout(timer); signal.removeEventListener("abort", abort);
