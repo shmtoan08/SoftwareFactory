@@ -84,6 +84,72 @@ BEGIN
   IS DISTINCT FROM ARRAY['project_id','reservation_id','attempt_id','call_id','key_version','verified_at']
  THEN RAISE EXCEPTION 'Unexpected certificate data columns'; END IF;
 END $$;
+DO $$
+DECLARE
+ settlement_owner oid:='telemetry_dispatch_settlement_owner'::regrole;
+ dispatch_writer oid:='telemetry_dispatch_writer'::regrole;
+ routine regprocedure;
+BEGIN
+ FOREACH routine IN ARRAY ARRAY[
+  'telemetry.record_dispatch_verification(uuid,uuid,uuid,uuid)'::regprocedure,
+  'telemetry.settle_dispatch_attempt(uuid,uuid)'::regprocedure
+ ] LOOP
+  IF NOT EXISTS (
+   SELECT 1 FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
+   WHERE p.oid=routine AND p.proowner=settlement_owner AND p.prosecdef
+    AND NOT r.rolcanlogin AND p.proconfig=ARRAY['search_path=pg_catalog']
+  ) OR NOT has_function_privilege(dispatch_writer,routine,'EXECUTE') OR EXISTS (
+   SELECT 1 FROM pg_proc p
+   CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) acl
+   WHERE p.oid=routine AND acl.privilege_type='EXECUTE'
+    AND (acl.grantee NOT IN (settlement_owner,dispatch_writer)
+     OR (acl.grantee=dispatch_writer AND acl.is_grantable))
+  ) THEN RAISE EXCEPTION 'Settlement function authority changed for %',routine; END IF;
+ END LOOP;
+
+ IF EXISTS (
+  SELECT 1 FROM pg_auth_members WHERE member=settlement_owner OR roleid=settlement_owner
+ ) THEN RAISE EXCEPTION 'Settlement owner has role memberships'; END IF;
+
+ IF EXISTS (
+  WITH allowed(relation,access,columns) AS (VALUES
+   ('telemetry.settlements','SELECT','project_id,ledger_call_id,invocation_id'),
+   ('telemetry.invocations','SELECT','invocation_id,key_version,prompt_id,prompt_version,prompt_hmac_ref'),
+   ('telemetry.dispatch_reservations','SELECT','project_id,reservation_id,attempt_id,cost_session_id'),
+   ('telemetry.dispatch_attempts','SELECT','project_id,reservation_id,attempt_id,task_id,pipeline_session_id,provider,model,prompt_id,prompt_version'),
+   ('telemetry.accounting_links','SELECT','project_id,reservation_id,attempt_id,call_id,converted_at'),
+   ('public.model_call_ledgers','SELECT','project_id,call_id,cost_session_id,task_id,pipeline_session_id,provider,model,prompt_id,prompt_version,status'),
+   ('telemetry.dispatch_verifications','SELECT','project_id,reservation_id,attempt_id,call_id,key_version'),
+   ('telemetry.dispatch_verifications','INSERT','project_id,reservation_id,attempt_id,call_id,key_version'),
+   ('telemetry.dispatch_events','SELECT','project_id,attempt_id,sequence,kind,event_digest,ledger_call_id'),
+   ('telemetry.dispatch_events','INSERT','project_id,attempt_id,sequence,kind,prior_kind,prior_digest,event_digest,actor_ref,ledger_call_id')
+  ), expected AS (
+   SELECT relation::regclass AS relation,access,unnest(string_to_array(columns,',')) AS column_name
+   FROM allowed
+  ), actual AS (
+   SELECT a.attrelid::regclass AS relation,acl.privilege_type AS access,a.attname::text AS column_name
+   FROM pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) acl
+   WHERE acl.grantee=settlement_owner AND NOT acl.is_grantable AND NOT a.attisdropped
+  )
+  (SELECT * FROM expected EXCEPT SELECT * FROM actual)
+  UNION ALL
+  (SELECT * FROM actual EXCEPT SELECT * FROM expected)
+ ) OR EXISTS (
+  SELECT 1 FROM pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) acl
+  WHERE acl.grantee=settlement_owner AND acl.is_grantable
+ ) OR EXISTS (
+  SELECT 1 FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) acl
+  WHERE acl.grantee=settlement_owner
+ ) OR EXISTS (
+  SELECT 1 FROM pg_class c
+  WHERE c.oid IN ('telemetry.settlements'::regclass,'telemetry.invocations'::regclass,
+   'telemetry.dispatch_reservations'::regclass,'telemetry.dispatch_attempts'::regclass,
+   'telemetry.accounting_links'::regclass,'public.model_call_ledgers'::regclass,
+   'telemetry.dispatch_verifications'::regclass,'telemetry.dispatch_events'::regclass)
+   AND (has_table_privilege(settlement_owner,c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+    OR has_any_column_privilege(settlement_owner,c.oid,'UPDATE,REFERENCES'))
+ ) THEN RAISE EXCEPTION 'Settlement owner column grants changed'; END IF;
+END $$;
 SET LOCAL ROLE app_runtime;
 SELECT set_config('app.current_project_id','10000000-0000-0000-0000-000000000291',true);
 DO $$ BEGIN

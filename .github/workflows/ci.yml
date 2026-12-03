@@ -2738,8 +2738,7 @@ jobs:
           psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0037_t1_dispatch_settlement.sql
           psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0037_t1_dispatch_settlement.sql
           node packages/database/tests/telemetry-accounting-visibility.mjs
-          psql -v ON_ERROR_STOP=1 -v dispatch_concurrency_seed=1 -f packages/database/tests/telemetry-dispatch-recovery.sql
-          psql -v ON_ERROR_STOP=1 -f packages/database/tests/telemetry-dispatch-settlement.sql
+          node packages/database/tests/telemetry-dispatch-settlement-service.mjs
           node packages/database/tests/telemetry-dispatch-settlement-memory.mjs
 
       - name: Execute Full Test Suite
