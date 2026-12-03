@@ -13,6 +13,7 @@ import {
 import { LiveModelProviderClient, type ModelProviderConfig } from "./model-providers.ts";
 
 export * from "./model-providers.ts";
+export { composeManagedDispatchFixture } from "./managed-dispatch-fixture.ts";
 export * from "./prompt-registry.ts";
 export * from "./structured-output.ts";
 export * from "./cost-guard.ts";

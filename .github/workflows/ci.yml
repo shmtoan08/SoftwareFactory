@@ -2740,6 +2740,7 @@ jobs:
           node packages/database/tests/telemetry-accounting-visibility.mjs
           node packages/database/tests/telemetry-dispatch-settlement-service.mjs
           node packages/database/tests/telemetry-dispatch-settlement-memory.mjs
+          node packages/database/tests/telemetry-managed-dispatch-fixture.mjs
 
       - name: Execute Full Test Suite
         env:
