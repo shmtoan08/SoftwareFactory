@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { buildPostgresPoolConfigFromEnv, PostgresControlPlaneRepository, PostgresRuntimePool } from "../src/index.ts";
 import { LiveModelProviderClient, ManagedModelProviderExecutor, ModelProviderHttpError, PromptRegistry } from "../../adapter-sdk/src/index.ts";
 import { composeManagedDispatchFixture, DispatchSendPermit } from "../../adapter-sdk/src/managed-dispatch-fixture.ts";
+import { composeManagedSessionLifecycleFixture } from "../../adapter-sdk/src/managed-session-lifecycle-fixture.ts";
 import { deriveProtectedTemplateHmac } from "../../adapter-sdk/src/protected-template-hmac.ts";
 
 const source = process.env.PGDATABASE;
@@ -59,23 +61,22 @@ const pauseSnapshot = () => sql(`SELECT
  (SELECT count(*) FROM public.budget_denial_intents WHERE project_id='${projectId}')`);
 
 let created = false;
-let seeded = false;
 let pool;
 try {
   execFileSync("createdb", ["--maintenance-db", source, "--template", source, database], { timeout: 15000 });
   created = true;
   execFileSync("psql", [...args, "-v", "dispatch_concurrency_seed=1", "-f",
     fileURLToPath(new URL("./telemetry-dispatch-recovery.sql", import.meta.url))], { timeout: 15000 });
-  seeded = true;
   sql(`CREATE ROLE ${guardRole} LOGIN NOINHERIT;
     GRANT telemetry_cost_guard TO ${guardRole};
-    INSERT INTO telemetry.service_projects SELECT oid,rolname,'${projectId}','dispatch'
-     FROM pg_roles WHERE rolname='${guardRole}';
+    INSERT INTO telemetry.service_projects SELECT oid,rolname,'${projectId}',capability
+     FROM pg_roles CROSS JOIN (VALUES ('dispatch'),('accounting')) AS r(capability)
+     WHERE rolname='${guardRole}';
     INSERT INTO public.model_cost_sessions(cost_session_id,project_id,task_id,max_tokens_per_request,
       max_cost_micro_usd_per_request,session_token_budget,session_cost_budget_micro_usd)
     SELECT ('20000000-0000-0000-0000-000000000'||n)::uuid,'${projectId}','${taskId}',
       CASE WHEN n=301 THEN 1 ELSE 100 END,10000,1000,100000
-    FROM generate_series(301,309) n;`);
+    FROM generate_series(301,314) n;`);
 
   pool = new PostgresRuntimePool(buildPostgresPoolConfigFromEnv({ ...process.env, PGDATABASE: database }));
   const store = new PostgresControlPlaneRepository(pool);
@@ -108,8 +109,9 @@ try {
   const original = new ManagedModelProviderExecutor({ costGuard, promptRegistry, defaultMaxTokens: 2,
     client: new LegacyFake({ provider: "anthropic", model, apiKey: "fixture" }, {}) });
 
-  const make = ({ reply = { kind: "completed", response }, onStart, reserveReceipt } = {}) =>
-    composeManagedDispatchFixture(original, {
+  const make = ({ reply = { kind: "completed", response }, onStart, reserveReceipt, lifecycle } = {}) =>
+    (lifecycle ? composeManagedSessionLifecycleFixture : composeManagedDispatchFixture)(original, {
+      ...lifecycle,
       enabled: true,
       authority: {
         async reserve(binding) {
@@ -247,13 +249,209 @@ try {
   assert.equal(linked(unknown), "");
   assert.equal(sql(`SELECT count(*) FROM public.model_call_ledgers WHERE cost_session_id='${id(2, 307)}'`), "0");
   assert.equal(sql(`SELECT count(*) FROM telemetry.dispatch_reservation_releases WHERE reservation_id='${unknown.reservation_id}'`), "0");
+  const sessionFor = n => ({ projectId, costSessionId: id(2, n) });
+  const status = n => sql(`SELECT status FROM public.model_cost_sessions WHERE cost_session_id='${id(2,n)}'`);
+  const state = binding => sql(`SELECT count(l.call_id),count(a.converted_at),count(rr.released_at)
+   FROM telemetry.dispatch_reservations r LEFT JOIN telemetry.accounting_links a USING(project_id,reservation_id)
+   LEFT JOIN public.model_call_ledgers l ON l.call_id=a.call_id AND l.project_id=r.project_id
+   LEFT JOIN telemetry.dispatch_reservation_releases rr ON rr.project_id=r.project_id AND rr.reservation_id=r.reservation_id
+   WHERE r.reservation_id='${binding.reservation_id}'`);
+  const totals = n => sql(`SELECT tokens_used_total,cost_used_micro_usd FROM public.model_cost_sessions WHERE cost_session_id='${id(2,n)}'`);
+  const fixtureSql = (deadlineAt, role, statement) => {
+    const remaining = deadlineAt - Date.now();
+    assert(remaining > 0, "fixture SQL deadline expired before begin");
+    return sql(`${role}
+     BEGIN; SET LOCAL statement_timeout='${remaining}ms'; SET LOCAL idle_in_transaction_session_timeout='${remaining}ms';
+     ${statement}; COMMIT;`);
+  };
+  const accounting = {
+    finalize: (ledger, deadlineAt) => pool.withFixtureHostDeadline(deadlineAt, () => costGuard.finalizeModelCallLedger(ledger)),
+    async convert(session, callId, deadlineAt) {
+      let result;
+      try {
+        result = fixtureSql(deadlineAt, "", `SELECT r.reservation_id AS linked_reservation
+         FROM telemetry.dispatch_reservations r JOIN telemetry.accounting_links a USING(project_id,reservation_id)
+         WHERE r.project_id=${literal(session.projectId)} AND r.cost_session_id=${literal(session.costSessionId)}
+          AND a.call_id=${literal(callId)}
+         \\gset
+         ${guard}
+         SELECT telemetry.convert_dispatch_accounting(${literal(session.projectId)}, :'linked_reservation')`);
+      } catch (error) {
+        if (String(error.stderr).includes("canceling statement due to statement timeout")) {
+          return { status: "incomplete", reason: "deadline" };
+        }
+        throw error;
+      }
+      assert(["converted", "already_converted"].includes(result), "missing exact committed accounting link");
+      return { status: "converted" };
+    },
+    async unresolved(session, deadlineAt) {
+      const result = fixtureSql(deadlineAt, "", `SELECT r.reservation_id FROM telemetry.dispatch_reservations r
+       LEFT JOIN telemetry.dispatch_reservation_releases rr USING(project_id,reservation_id)
+       WHERE r.project_id=${literal(session.projectId)} AND r.cost_session_id=${literal(session.costSessionId)}
+        AND rr.reservation_id IS NULL ORDER BY r.reservation_id`);
+      return result ? result.split("\n") : [];
+    },
+    async close(session, deadlineAt) {
+      const project = literal(session.projectId), sessionId = literal(session.costSessionId);
+      const result = fixtureSql(deadlineAt, "", `DO $$
+       BEGIN
+        PERFORM 1 FROM public.model_cost_sessions WHERE project_id=${project} AND cost_session_id=${sessionId} FOR UPDATE;
+       END $$;
+       UPDATE public.model_cost_sessions s SET status='CLOSED'
+       WHERE s.project_id=${project} AND s.cost_session_id=${sessionId}
+        AND NOT EXISTS (SELECT 1 FROM telemetry.dispatch_reservations r
+         LEFT JOIN telemetry.accounting_links a USING(project_id,reservation_id)
+         LEFT JOIN telemetry.dispatch_reservation_releases rr USING(project_id,reservation_id)
+         WHERE r.project_id=s.project_id AND r.cost_session_id=s.cost_session_id
+          AND (rr.reservation_id IS NULL OR (a.call_id IS NOT NULL AND a.converted_at IS NULL)))
+        AND s.tokens_used_total >= (SELECT COALESCE(sum(l.actual_total_tokens),0)
+         FROM telemetry.dispatch_reservations r JOIN telemetry.accounting_links a USING(project_id,reservation_id)
+         JOIN public.model_call_ledgers l USING(project_id,call_id)
+         WHERE r.project_id=s.project_id AND r.cost_session_id=s.cost_session_id)
+        AND s.cost_used_micro_usd >= (SELECT COALESCE(sum(l.actual_cost_micro_usd),0)
+         FROM telemetry.dispatch_reservations r JOIN telemetry.accounting_links a USING(project_id,reservation_id)
+         JOIN public.model_call_ledgers l USING(project_id,call_id)
+         WHERE r.project_id=s.project_id AND r.cost_session_id=s.cost_session_id)
+       RETURNING s.status`);
+      return result === "CLOSED";
+    },
+  };
+  const lockSession = async n => {
+    const owner = spawn("psql", args, { stdio: ["pipe", "pipe", "inherit"] });
+    const exited = once(owner, "close");
+    const ready = once(owner.stdout, "data");
+    owner.stdin.write(`BEGIN; SELECT cost_session_id FROM public.model_cost_sessions WHERE cost_session_id='${id(2,n)}' FOR UPDATE;\n`);
+    await Promise.race([ready, exited.then(() => { throw new Error("fixture lock holder exited early"); })]);
+    return async () => {
+      owner.stdin.end("ROLLBACK;\n");
+      assert.equal((await exited)[0], 0);
+    };
+  };
+
+  // 16a/e: the conversion observes a committed finalize, times out on the
+  // independent row lock, retries by ledger link, and gates the caller result.
+  let unlock;
+  let attemptsUsed = 0;
+  const ack = Promise.withResolvers();
+  const releaseConversionAck = Promise.withResolvers();
+  const retryAccounting = { ...accounting,
+    async finalize(ledger, deadlineAt) {
+      const result = await accounting.finalize(ledger, deadlineAt);
+      unlock = await lockSession(310);
+      return result;
+    },
+    async convert(session, callId, deadlineAt) {
+      const result = await accounting.convert(session, callId, deadlineAt);
+      attemptsUsed++;
+      if (attemptsUsed === 1) {
+        assert.deepEqual(result, { status: "incomplete", reason: "deadline" });
+        assert.equal(state(attempts.at(-1)), "1|0|0");
+        await unlock();
+        unlock = undefined;
+      } else {
+        assert.deepEqual(result, { status: "converted" });
+        ack.resolve();
+        await releaseConversionAck.promise;
+      }
+      return result;
+    },
+  };
+  const lifecycle = { accounting: retryAccounting, maxAttempts: 2, deadline: phase => Date.now() + (phase === "conversion" ? 100 : 3000) };
+  let completed = false;
+  const run = make({ lifecycle }).executeStructuredPrompt(request(310)).then(result => {
+    completed = true;
+    return result;
+  });
+  try {
+    await Promise.race([ack.promise, run]);
+    assert.equal(completed, false);
+    assert.equal(state(attempts.at(-1)), "1|1|1");
+  } finally {
+    await unlock?.();
+    releaseConversionAck.resolve();
+  }
+  const settled = await run;
+  assert.equal(settled.status, "converted");
+  assert.equal(attemptsUsed, 2);
+  const booked = totals(310);
+  assert.equal(booked, `5|${settled.result.actualCostMicroUsd}`);
+  assert.equal((await accounting.convert(sessionFor(310), settled.result.ledger.call_id, lifecycle.deadline("conversion"))).status, "converted");
+  assert.equal(totals(310), booked);
+  const closeLifecycle = make({ lifecycle });
+  sql(`UPDATE public.model_cost_sessions SET tokens_used_total=0 WHERE cost_session_id='${id(2,310)}'`);
+  assert.equal(await closeLifecycle.close(sessionFor(310)), false, "completion check requires both totals");
+  sql(`UPDATE public.model_cost_sessions SET tokens_used_total=5 WHERE cost_session_id='${id(2,310)}'`);
+  assert.equal(await closeLifecycle.close(sessionFor(310)), true);
+  assert.equal(status(310), "CLOSED");
+
+  // 11'/14'/15'/16c/d: every attempt is bounded; exhaustion reports exactly
+  // the still-held reservation. A caller-supplied reservation is ignored.
+  let failures = 0;
+  const exhaust = { ...accounting,
+    async finalize(ledger, deadlineAt) {
+      const result = await accounting.finalize(ledger, deadlineAt);
+      unlock = await lockSession(311);
+      return result;
+    },
+    async convert(session, callId, deadlineAt) {
+      const result = await accounting.convert(session, callId, deadlineAt);
+      assert.deepEqual(result, { status: "incomplete", reason: "deadline" });
+      failures++;
+      return result;
+    },
+  };
+  const exhausted = make({ lifecycle: { ...lifecycle, accounting: exhaust } });
+  try {
+    const result = await exhausted.executeStructuredPrompt({ ...request(311), reservation_id: first.reservation_id });
+    assert.deepEqual(result, { status: "incomplete", reason: "deadline", unresolved: [attempts.at(-1).reservation_id] });
+    assert.equal(failures, 2);
+    assert.equal(state(attempts.at(-1)), "1|0|0");
+  } finally { await unlock?.(); unlock = undefined; }
+  assert.equal(await exhausted.close(sessionFor(311)), false);
+  assert.equal(status(311), "ACTIVE");
+  sql(`UPDATE public.model_cost_sessions SET status='EXHAUSTED' WHERE cost_session_id='${id(2,311)}'`);
+  const denied = { ...attempts.at(-1), reservation_id: randomUUID(), attempt_id: randomUUID(), invocationId: randomUUID() };
+  const deniedReceipt = callSql(guard, reserveSql(denied)).split("|");
+  assert.equal(deniedReceipt[0], "");
+  assert.match(sql(`SELECT block_reason FROM public.model_call_ledgers WHERE call_id='${deniedReceipt[3]}'`), /^SESSION_EXHAUSTED:/);
+  assert.equal(await exhausted.close(sessionFor(311)), false);
+  const failedAttemptCallId = linked(attempts.at(-1)).split("|")[0];
+  assert.equal((await accounting.convert(sessionFor(311), failedAttemptCallId, lifecycle.deadline("conversion"))).status, "converted");
+  assert.equal(status(311), "EXHAUSTED");
+  assert.equal(await exhausted.close(sessionFor(311)), true);
+  assert.equal(status(311), "CLOSED");
+
+  // Enrolled provider failure still finalizes and converts. Unknown transport
+  // keeps the started hold and prevents closing even though no link exists.
+  const normalLifecycle = { ...lifecycle, accounting };
+  const failedProvider = new ModelProviderHttpError("anthropic", 400, "definitive fixture failure", usage);
+  await assert.rejects(make({ lifecycle: normalLifecycle, reply: { kind: "failed", error: failedProvider } })
+    .executeStructuredPrompt(request(313)), error => error === failedProvider);
+  assert.equal(state(attempts.at(-1)), "1|1|1");
+  const unresolvedTransport = make({ lifecycle: normalLifecycle, reply: { kind: "unknown" } });
+  const unknownResult = await unresolvedTransport.executeStructuredPrompt(request(314));
+  assert.deepEqual(unknownResult, { status: "incomplete", reason: "unknown", unresolved: [attempts.at(-1).reservation_id] });
+  assert.equal(state(attempts.at(-1)), "0|0|0");
+  assert.equal(await unresolvedTransport.close(sessionFor(314)), false);
+
+  // Deadline settles the owning transaction and releases its lock.
+  const hostSession = { currentProjectId: projectId, currentPrincipalId: "fixture", currentRole: "core_api_service" };
+  await assert.rejects(pool.withFixtureHostDeadline(Date.now() + 500, () =>
+    pool.withRlsTransaction(hostSession, async conn => {
+      await conn.query("UPDATE public.model_cost_sessions SET tokens_used_total=9 WHERE cost_session_id=$1", [id(2,312)]);
+      await new Promise(() => {});
+    })), /deadline exceeded/i);
+  assert.equal(totals(312), "0|0");
+  fixtureSql(Date.now() + 1000, "", `SELECT 1 FROM public.model_cost_sessions WHERE cost_session_id='${id(2,312)}' FOR UPDATE`);
+  console.log("E2-2: post-commit conversion, deadlines, retry, unresolved and guarded close");
   console.log("Managed dispatch fixture X1–X9: gates, exact identity, commit fence, permit and outcomes");
 } finally {
   try {
     await pool?.close();
     if (created) execFileSync("dropdb", ["--maintenance-db", source, "--force", database], { timeout: 15000 });
   } finally {
-    if (seeded) execFileSync("psql", ["-X", "-v", "ON_ERROR_STOP=1", "-d", source], {
+    execFileSync("psql", ["-X", "-v", "ON_ERROR_STOP=1", "-d", source], {
       input: `DROP ROLE IF EXISTS ${guardRole},sf_dispatch_writer_fixture,sf_dispatch_recovery_fixture;`, timeout: 10000,
     });
   }

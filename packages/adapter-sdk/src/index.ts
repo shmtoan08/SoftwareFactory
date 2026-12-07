@@ -14,6 +14,7 @@ import { LiveModelProviderClient, type ModelProviderConfig } from "./model-provi
 
 export * from "./model-providers.ts";
 export { composeManagedDispatchFixture } from "./managed-dispatch-fixture.ts";
+export { composeManagedSessionLifecycleFixture } from "./managed-session-lifecycle-fixture.ts";
 export * from "./prompt-registry.ts";
 export * from "./structured-output.ts";
 export * from "./cost-guard.ts";

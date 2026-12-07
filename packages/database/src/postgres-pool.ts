@@ -1252,6 +1252,7 @@ export class PostgresRuntimePool {
   private readonly activeConnections: Set<PooledPgConnection> = new Set();
   private readonly waiters: PoolAcquireWaiter[] = [];
   private readonly txAsyncStorage = new AsyncLocalStorage<ActiveTxState>();
+  private readonly fixtureHostDeadline = new AsyncLocalStorage<number>();
   private transactionsExecuted = 0;
   private discardAllExecuted = 0;
   private closed = false;
@@ -1440,6 +1441,9 @@ export class PostgresRuntimePool {
       currentRole: ctx.currentRole ?? "anonymous",
     };
 
+    const fixtureDeadline = this.fixtureHostDeadline.getStore();
+    if (fixtureDeadline !== undefined) return this.runFixtureHostTransaction(session, fixtureDeadline, fn);
+
     const conn = await this.acquire();
     this.transactionsExecuted += 1;
     let committed = false;
@@ -1469,6 +1473,56 @@ export class PostgresRuntimePool {
       throw error;
     } finally {
       await this.release(conn);
+      await this.finishTransaction(state, transactionError);
+    }
+  }
+
+  /** Gives the fixture's root and autonomous transactions one caller-owned deadline. */
+  public withFixtureHostDeadline<T>(deadlineAt: number, run: () => Promise<T>): Promise<T> {
+    if (this.txAsyncStorage.getStore() || this.fixtureHostDeadline.getStore() !== undefined ||
+      !Number.isSafeInteger(deadlineAt) || deadlineAt <= Date.now() || deadlineAt - Date.now() > 2147483647) {
+      throw new Error("Invalid fixture host deadline or transaction scope");
+    }
+    return this.fixtureHostDeadline.run(deadlineAt, run);
+  }
+
+  private async runFixtureHostTransaction<T>(
+    session: RlsSessionContext,
+    deadlineAt: number,
+    fn: (conn: PooledPgConnection, session: RlsSessionContext) => Promise<T> | T,
+  ): Promise<T> {
+    if (this.closed || Date.now() >= deadlineAt) throw new Error("Fixture host transaction deadline exceeded");
+    const conn = await PooledPgConnection.connect(this.config, deadlineAt);
+    const state: ActiveTxState = { conn, session, afterEnd: [] };
+    this.transactionsExecuted++;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let transactionError: unknown;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          conn.abortReadOperation();
+          reject(new Error("Fixture host transaction deadline exceeded"));
+        }, Math.max(0, deadlineAt - Date.now()));
+      });
+      return await Promise.race([deadline, (async () => {
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) throw new Error("Fixture host transaction deadline exceeded");
+        await conn.simpleQuery("BEGIN; SET LOCAL ROLE app_runtime;");
+        await conn.query(
+          "SELECT set_config('app.current_project_id',$1::text,true),set_config('app.current_principal_id',$2::text,true),set_config('app.current_role',$3::text,true),set_config('statement_timeout',$4::text,true),set_config('idle_in_transaction_session_timeout',$4::text,true);",
+          [session.currentProjectId ?? "", session.currentPrincipalId ?? "", session.currentRole, String(remaining)]
+        );
+        const result = await this.txAsyncStorage.run(state, () => fn(conn, session));
+        if (Date.now() >= deadlineAt || !conn.isAlive()) throw new Error("Fixture host transaction deadline exceeded");
+        await conn.simpleQuery("COMMIT;");
+        return result;
+      })()]);
+    } catch (error) {
+      transactionError = error;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      await conn.close();
       await this.finishTransaction(state, transactionError);
     }
   }
@@ -1532,6 +1586,9 @@ export class PostgresRuntimePool {
       currentPrincipalId: ctx.currentPrincipalId ?? null,
       currentRole: ctx.currentRole ?? "anonymous",
     };
+    const fixtureDeadline = this.fixtureHostDeadline.getStore();
+    if (fixtureDeadline !== undefined) return this.runFixtureHostTransaction(session, fixtureDeadline, fn);
+
     const conn = await PooledPgConnection.connect(this.config);
     this.transactionsExecuted += 1;
     let committed = false;
