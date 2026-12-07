@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { buildPostgresPoolConfigFromEnv, PostgresControlPlaneRepository, PostgresRuntimePool } from "../src/index.ts";
@@ -76,7 +77,7 @@ try {
       max_cost_micro_usd_per_request,session_token_budget,session_cost_budget_micro_usd)
     SELECT ('20000000-0000-0000-0000-000000000'||n)::uuid,'${projectId}','${taskId}',
       CASE WHEN n=301 THEN 1 ELSE 100 END,10000,1000,100000
-    FROM generate_series(301,314) n;`);
+    FROM generate_series(301,321) n;`);
 
   pool = new PostgresRuntimePool(buildPostgresPoolConfigFromEnv({ ...process.env, PGDATABASE: database }));
   const store = new PostgresControlPlaneRepository(pool);
@@ -109,7 +110,33 @@ try {
   const original = new ManagedModelProviderExecutor({ costGuard, promptRegistry, defaultMaxTokens: 2,
     client: new LegacyFake({ provider: "anthropic", model, apiKey: "fixture" }, {}) });
 
-  const make = ({ reply = { kind: "completed", response }, onStart, reserveReceipt, lifecycle } = {}) =>
+  const hostSession = { currentProjectId: projectId, currentPrincipalId: "fixture", currentRole: "core_api_service" };
+  // The fixture admin switches to the same service principals used by psql.
+  // Once seeded, the concurrent execution path sends all SQL on Node connections.
+  const wire = (deadline, body) => pool.withFixtureHostDeadline(deadline, () =>
+    pool.withRlsTransaction(hostSession, async conn => {
+      await conn.query("RESET ROLE");
+      return body(conn);
+    }));
+  const transact = async (role, statement) => {
+    const deadline = Date.now() + 12000;
+    for (;;) {
+      try {
+        return await wire(deadline, async conn => {
+          await conn.simpleQuery(role);
+          const { rows } = await conn.query(statement);
+          return Object.values(rows[0] ?? {}).map(value => value ?? "").join("|");
+        });
+      } catch (error) {
+        // Prepare/start intentionally use NOWAIT on the shared task fence.
+        // Only retry a known lock rejection, never an ambiguous commit.
+        if (role !== writer || error.sqlState !== "55P03" || Date.now() + 20 >= deadline) throw error;
+        await delay(20);
+      }
+    }
+  };
+
+  const make = ({ reply = { kind: "completed", response }, onStart, reserveReceipt, lifecycle, inProcess = false } = {}) =>
     (lifecycle ? composeManagedSessionLifecycleFixture : composeManagedDispatchFixture)(original, {
       ...lifecycle,
       enabled: true,
@@ -117,25 +144,27 @@ try {
         async reserve(binding) {
           attempts.push(binding);
           events.push("reserve");
-          const [reservation_id, attempt_id, expiresAt, blockedLedgerId] = callSql(guard, reserveSql(binding)).split("|");
+          const [reservation_id, attempt_id, expiresAt, blockedLedgerId] = (await (inProcess ? transact : callSql)(guard, reserveSql(binding))).split("|");
           return blockedLedgerId ? { blockedLedgerId } :
             reserveReceipt ? reserveReceipt : { reservation_id, attempt_id, expiresAt };
         },
         async prepare(binding) {
           events.push("prepare");
-          return callSql(writer, prepareSql(binding));
+          return (inProcess ? transact : callSql)(writer, prepareSql(binding));
         },
         async start(binding) {
           events.push("start");
-          const result = callSql(writer, startSql(binding));
+          const result = await (inProcess ? transact : callSql)(writer, startSql(binding));
           const receipt = onStart ? await onStart(binding) : undefined;
           events.push("ack");
           return receipt ?? result;
         },
       },
       async complete() {
-        assert.equal(events.at(-1), "ack");
-        assert.equal(started(attempts.at(-1)), "1", "check from a different login after commit");
+        if (!inProcess) {
+          assert.equal(events.at(-1), "ack");
+          assert.equal(started(attempts.at(-1)), "1", "check from a different login after commit");
+        }
         events.push("provider");
         return typeof reply === "function" ? reply() : reply;
       },
@@ -436,7 +465,6 @@ try {
   assert.equal(await unresolvedTransport.close(sessionFor(314)), false);
 
   // Deadline settles the owning transaction and releases its lock.
-  const hostSession = { currentProjectId: projectId, currentPrincipalId: "fixture", currentRole: "core_api_service" };
   await assert.rejects(pool.withFixtureHostDeadline(Date.now() + 500, () =>
     pool.withRlsTransaction(hostSession, async conn => {
       await conn.query("UPDATE public.model_cost_sessions SET tokens_used_total=9 WHERE cost_session_id=$1", [id(2,312)]);
@@ -444,6 +472,156 @@ try {
     })), /deadline exceeded/i);
   assert.equal(totals(312), "0|0");
   fixtureSql(Date.now() + 1000, "", `SELECT 1 FROM public.model_cost_sessions WHERE cost_session_id='${id(2,312)}' FOR UPDATE`);
+  const finalizeOwned = ledger => pool.withFixtureFinalizeOwnership(() => store.finalizeModelCallLedger(ledger));
+  const ownedAccounting = { ...accounting,
+    finalize: (ledger, deadline) => pool.withFixtureHostDeadline(deadline, () => finalizeOwned(ledger)),
+    async convert(session, callId, deadline) {
+      return wire(deadline, async conn => {
+        const { rows } = await conn.query(`SELECT a.reservation_id FROM telemetry.accounting_links a
+          JOIN telemetry.dispatch_reservations r USING(project_id,reservation_id)
+          WHERE a.project_id=$1 AND r.cost_session_id=$2 AND a.call_id=$3`, [session.projectId,session.costSessionId,callId]);
+        assert.equal(rows.length, 1);
+        await conn.simpleQuery(guard);
+        const result = await conn.query("SELECT telemetry.convert_dispatch_accounting($1,$2) AS disposition",
+          [session.projectId, rows[0].reservation_id]);
+        assert(["converted", "already_converted"].includes(result.rows[0].disposition));
+        return { status: "converted" };
+      });
+    },
+  };
+  const limits = { maxAttempts: 2, deadline: () => Date.now() + 12000 };
+  const aggregate = () => pool.withRlsTransaction(hostSession, () => store.getProjectBudgetSnapshot(projectId));
+  const usagePair = u => [u.tokens_used, u.cost_micro_usd];
+  const checked = async (n, before, expected) => {
+    const current = await aggregate();
+    const used = totals(n).split("|").map(Number);
+    const sums = sql(`SELECT COALESCE(sum(actual_total_tokens),0),COALESCE(sum(actual_cost_micro_usd),0)
+     FROM public.model_call_ledgers WHERE project_id='${projectId}' AND cost_session_id='${id(2,n)}'`).split("|").map(Number);
+    assert.deepEqual(used, expected);
+    assert.deepEqual(sums, used);
+    for (const [latest, previous] of [[current.usage,before.usage],[current.task_usage[taskId],before.task_usage[taskId]]]) {
+      assert.deepEqual(usagePair(latest).map((v, i) => v - usagePair(previous)[i]), used);
+    }
+  };
+
+  // 25/26: distinct caller task tries SAVEPOINT and simple/extended SQL at
+  // the exact previous failure point. All use the connection handed to the caller.
+  const inspectRace = async (n, phase) => {
+    const reset = phase === "reset";
+    const before = await aggregate();
+    const captured = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const rawQuery = pool.queryInActiveTx.bind(pool);
+    const competing = captured.promise.then(async ({ conn, pid }) => {
+      try {
+        if (reset) {
+          await wire(Date.now() + 12000, admin => admin.query("SELECT pg_terminate_backend($1)", [pid]));
+        } else {
+          const contenders = await Promise.allSettled([
+            conn.query("SAVEPOINT between_writes"),
+            conn.simpleQuery("SELECT 90"),
+            conn.query("SELECT $1::integer", [91]),
+          ]);
+          assert(contenders.every(r => r.status === "rejected" && r.reason.message === "DISPATCH_FIXTURE_CONNECTION_BUSY"));
+        }
+      } finally { resume.resolve(); }
+    });
+    const run = make({ inProcess: true, lifecycle: {
+      ...limits, accounting: { ...ownedAccounting,
+        finalize(ledger, deadline) {
+          return pool.withFixtureHostDeadline(deadline, () => pool.withRlsTransaction(hostSession, async conn => {
+            const { rows } = await conn.query("SELECT pg_backend_pid() AS pid");
+            pool.queryInActiveTx = async (statement, params) => {
+              const totalsWrite = /UPDATE model_cost_sessions/.test(statement);
+              const pairWrite = statement.startsWith("WITH inserted AS (INSERT INTO model_call_ledgers");
+              const stopAndTest = async () => {
+                captured.resolve({ conn, pid: rows[0].pid });
+                await resume.promise;
+              };
+              if (phase === "before totals" && totalsWrite) await stopAndTest();
+              const result = await rawQuery(statement, params);
+              if ((phase === "after pair" && pairWrite) ||
+                ((phase === "after totals" || reset) && totalsWrite)) await stopAndTest();
+              return result;
+            };
+            try {
+              return await finalizeOwned(ledger);
+            } finally {
+              pool.queryInActiveTx = rawQuery;
+            }
+          }));
+        },
+      },
+    }}).executeStructuredPrompt(request(n));
+    if (reset) {
+      await assert.rejects(run, /terminating connection|closed|57P01/i);
+      await checked(n, before, [0,0]);
+      assert.equal(state(attempts.at(-1)), "0|0|0");
+      assert.equal(holdCount(n), "1");
+      assert.equal(started(attempts.at(-1)), "1");
+    } else {
+      assert.equal((await run).status, "converted");
+      await checked(n, before, [5,39]);
+      assert.equal(state(attempts.at(-1)), "1|1|1");
+    }
+    await competing;
+  };
+  await inspectRace(315, "after totals");
+  await inspectRace(316, "reset");
+  await inspectRace(320, "before totals");
+  await inspectRace(321, "after pair");
+  console.log("E2-3: queued SAVEPOINT and raw queries refused, reset rolled back totals");
+
+  // 27: an unmarked, ordinary host transaction cannot prove ownership.
+  const beforeRefusal = await aggregate();
+  await assert.rejects(make({ inProcess: true, lifecycle: {
+    ...limits, accounting: { ...ownedAccounting,
+      finalize: ledger => pool.withRlsTransaction(hostSession, () => finalizeOwned(ledger)),
+    },
+  }}).executeStructuredPrompt(request(317)), /DISPATCH_FIXTURE_CONNECTION_NOT_OWNED/);
+  await checked(317, beforeRefusal, [0,0]);
+  assert.equal(state(attempts.at(-1)), "0|0|0");
+
+  // 28: a caller savepoint around the complete finalize still rolls everything back.
+  const beforeRollback = await aggregate();
+  const intentionallyRolledBack = new Error("fixture boundary rollback");
+  await assert.rejects(make({ inProcess: true, lifecycle: {
+    ...limits, accounting: { ...ownedAccounting,
+      async finalize(ledger, deadline) {
+        await pool.withFixtureHostDeadline(deadline, () => pool.withRlsTransaction(hostSession, async conn => {
+          await conn.query("SAVEPOINT around_finalize");
+          await finalizeOwned(ledger);
+          await conn.query("ROLLBACK TO SAVEPOINT around_finalize");
+          await conn.query("RELEASE SAVEPOINT around_finalize");
+        }));
+        throw intentionallyRolledBack;
+      },
+    },
+  }}).executeStructuredPrompt(request(318)), error => error === intentionallyRolledBack);
+  await checked(318, beforeRollback, [0,0]);
+  assert.equal(state(attempts.at(-1)), "0|0|0");
+
+  // 30: the three tasks overlap at the provider barrier and each independently
+  // commits its start, finalize and conversion on in-process connections.
+  const beforeThree = await aggregate();
+  const providers = Promise.withResolvers();
+  let arrivals = 0;
+  const three = Array.from({ length: 3 }, () => make({
+    inProcess: true,
+    async reply() {
+      if (++arrivals === 3) providers.resolve();
+      await providers.promise;
+      return { kind: "completed", response };
+    },
+    lifecycle: { ...limits, accounting: ownedAccounting },
+  }).executeStructuredPrompt(request(319)));
+  const result = await Promise.all(three);
+  assert(result.every(r => r.status === "converted"));
+  assert.equal(new Set(result.map(r => r.result.ledger.call_id)).size, 3);
+  await checked(319, beforeThree, [15,117]);
+  assert.equal((await ownedAccounting.unresolved(sessionFor(319), Date.now() + 1000)).length, 0);
+  assert(attempts.filter(a => a.request.cost_session_id === id(2,319)).every(a => state(a) === "1|1|1"));
+  console.log("E2-3: connection fence, reset recovery, rollback, aggregate parity and 3 in-process finalizers");
   console.log("E2-2: post-commit conversion, deadlines, retry, unresolved and guarded close");
   console.log("Managed dispatch fixture X1–X9: gates, exact identity, commit fence, permit and outcomes");
 } finally {

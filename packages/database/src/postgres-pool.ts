@@ -495,6 +495,8 @@ class PooledPgConnection {
   private recvBuffer: Buffer = Buffer.alloc(0);
   private waiters: WireWaiter[] = [];
   private wireQueue: Promise<void> = Promise.resolve();
+  readonly #fixtureWireContext = new AsyncLocalStorage<symbol>();
+  #fixtureWireOwner: symbol | undefined;
   private closed = false;
   private closeError: Error | null = null;
   public lastTxStatus: "I" | "T" | "E" = "I";
@@ -561,8 +563,33 @@ class PooledPgConnection {
     }
   }
 
+  async withFixtureWireOwnership<T>(deadlineAt: number, run: () => Promise<T>): Promise<T> {
+    const owner = Symbol("fixture finalize");
+    await this.enqueueWireOp(async () => {
+      if (!this.isAlive() || this.lastTxStatus !== "T" || this.#fixtureWireOwner || Date.now() >= deadlineAt) {
+        throw new Error("DISPATCH_FIXTURE_CONNECTION_NOT_OWNED");
+      }
+      this.#fixtureWireOwner = owner;
+    });
+    try {
+      return await this.#fixtureWireContext.run(owner, run);
+    } finally {
+      this.#fixtureWireOwner = undefined;
+    }
+  }
+
   private enqueueWireOp<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.wireQueue.then(fn, fn);
+    const requester = this.#fixtureWireContext.getStore();
+    if (this.#fixtureWireOwner && requester !== this.#fixtureWireOwner) {
+      return Promise.reject(new Error("DISPATCH_FIXTURE_CONNECTION_BUSY"));
+    }
+    const execute = () => {
+      if (this.#fixtureWireOwner && requester !== this.#fixtureWireOwner) {
+        return Promise.reject(new Error("DISPATCH_FIXTURE_CONNECTION_BUSY"));
+      }
+      return fn();
+    };
+    const run = this.wireQueue.then(execute, execute);
     this.wireQueue = run.then(
       () => undefined,
       () => undefined
@@ -1227,6 +1254,7 @@ interface ActiveTxState {
   readonly session: RlsSessionContext;
   readonly afterEnd: (() => Promise<void>)[];
   readonly readOnly?: boolean;
+  readonly fixtureDeadlineAt?: number;
 }
 
 interface PoolAcquireWaiter {
@@ -1253,6 +1281,7 @@ export class PostgresRuntimePool {
   private readonly waiters: PoolAcquireWaiter[] = [];
   private readonly txAsyncStorage = new AsyncLocalStorage<ActiveTxState>();
   private readonly fixtureHostDeadline = new AsyncLocalStorage<number>();
+  private readonly fixtureFinalizeOwnership = new AsyncLocalStorage<true>();
   private transactionsExecuted = 0;
   private discardAllExecuted = 0;
   private closed = false;
@@ -1486,6 +1515,20 @@ export class PostgresRuntimePool {
     return this.fixtureHostDeadline.run(deadlineAt, run);
   }
 
+  /** Enables the enrolled connection fence for the fixture only. */
+  public withFixtureFinalizeOwnership<T>(run: () => Promise<T>): Promise<T> {
+    return this.fixtureFinalizeOwnership.run(true, run);
+  }
+
+  public runEnrolledFixtureFinalize<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.fixtureFinalizeOwnership.getStore()) return run();
+    const state = this.txAsyncStorage.getStore();
+    if (state?.fixtureDeadlineAt === undefined || Date.now() >= state.fixtureDeadlineAt) {
+      throw new Error("DISPATCH_FIXTURE_CONNECTION_NOT_OWNED");
+    }
+    return state.conn.withFixtureWireOwnership(state.fixtureDeadlineAt, run);
+  }
+
   private async runFixtureHostTransaction<T>(
     session: RlsSessionContext,
     deadlineAt: number,
@@ -1493,7 +1536,7 @@ export class PostgresRuntimePool {
   ): Promise<T> {
     if (this.closed || Date.now() >= deadlineAt) throw new Error("Fixture host transaction deadline exceeded");
     const conn = await PooledPgConnection.connect(this.config, deadlineAt);
-    const state: ActiveTxState = { conn, session, afterEnd: [] };
+    const state: ActiveTxState = { conn, session, afterEnd: [], fixtureDeadlineAt: deadlineAt };
     this.transactionsExecuted++;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let transactionError: unknown;
@@ -6265,7 +6308,11 @@ export class PostgresControlPlaneRepository implements ControlPlaneStore {
     let outerSnapshot: string | undefined;
     const runInCurrentTx = async (): Promise<FinalizeModelCallResult> => {
       try {
-        return await executeLockedFinalize(false, outerSnapshot ?? (enrolled ? await captureSnapshot() : undefined));
+        if (enrolled) {
+          return await this.pool.runEnrolledFixtureFinalize(async () =>
+            executeLockedFinalize(false, outerSnapshot ?? await captureSnapshot()));
+        }
+        return await executeLockedFinalize(false, outerSnapshot);
       } catch (error) {
         mapPgError(error);
       }
