@@ -28,6 +28,8 @@ const request = n => ({ projectId, taskId, costSessionId: id(2, n), stage: "fixt
 const usage = { inputTokens: 3, outputTokens: 2, totalTokens: 5 };
 const response = { provider: "anthropic", model, endpoint: "fixture", contentText: "fixture result", requestSha256: "a".repeat(64), usage };
 const hmacKey = Buffer.alloc(32, 7);
+const accountingRegistrations = `SELECT principal_name,project_id FROM telemetry.service_projects
+ WHERE capability='accounting' ORDER BY principal_name,project_id`;
 
 const reserveSql = (binding, tokens = binding.request.estimated_input_tokens) => {
   const r = binding.request;
@@ -66,6 +68,7 @@ let pool;
 try {
   execFileSync("createdb", ["--maintenance-db", source, "--template", source, database], { timeout: 15000 });
   created = true;
+  assert.equal(sql(accountingRegistrations), "", "migrations must not seed an accounting principal");
   execFileSync("psql", [...args, "-v", "dispatch_concurrency_seed=1", "-f",
     fileURLToPath(new URL("./telemetry-dispatch-recovery.sql", import.meta.url))], { timeout: 15000 });
   sql(`CREATE ROLE ${guardRole} LOGIN NOINHERIT;
@@ -107,7 +110,15 @@ try {
   class LegacyFake extends LiveModelProviderClient {
     async complete() { events.push("legacy provider"); return response; }
   }
+  let observed = 0;
+  const telemetryObserver = {
+    begin() { observed++; },
+    usage() {},
+    failure() {},
+    ledgerCandidate() {},
+  };
   const original = new ManagedModelProviderExecutor({ costGuard, promptRegistry, defaultMaxTokens: 2,
+    telemetryObserver,
     client: new LegacyFake({ provider: "anthropic", model, apiKey: "fixture" }, {}) });
 
   const hostSession = { currentProjectId: projectId, currentPrincipalId: "fixture", currentRole: "core_api_service" };
@@ -621,6 +632,102 @@ try {
   await checked(319, beforeThree, [15,117]);
   assert.equal((await ownedAccounting.unresolved(sessionFor(319), Date.now() + 1000)).length, 0);
   assert(attempts.filter(a => a.request.cost_session_id === id(2,319)).every(a => state(a) === "1|1|1"));
+  // E2-4 item 10: the disabled lifecycle uses the legacy executor. The enabled
+  // lifecycle deliberately omits the observer, even when supplied on the source.
+  const beforeDisabled = observed;
+  const disabled = await composeManagedSessionLifecycleFixture(original).executeStructuredPrompt(request(309));
+  assert.equal(disabled.status, "legacy");
+  assert.equal(observed, beforeDisabled + 1);
+  assert.equal(holdCount(309), "0");
+  assert.equal((await make({ lifecycle: normalLifecycle }).executeStructuredPrompt(request(319))).status, "converted");
+  assert.equal(observed, beforeDisabled + 1);
+  assert.equal(sql(accountingRegistrations), `${guardRole}|${projectId}`);
+  const fixtureReferences = execFileSync("git", [
+    "grep", "-lE", "managed-(dispatch|session-lifecycle)-fixture|composeManaged(Dispatch|SessionLifecycle)Fixture|withFixtureFinalizeOwnership",
+    "--", "apps", "packages", ":!**/tests/**", ":!**/*.test.ts",
+  ], { cwd: new URL("../../../", import.meta.url), encoding: "utf8" }).trim().split("\n").sort();
+  assert.deepEqual(fixtureReferences, [
+    "packages/adapter-sdk/src/index.ts",
+    "packages/adapter-sdk/src/managed-dispatch-fixture.ts",
+    "packages/adapter-sdk/src/managed-session-lifecycle-fixture.ts",
+    "packages/database/src/postgres-pool.ts",
+  ], "fixture is exported but has no production composition call site");
+  console.log("E2-4 item 10: no production accounting registration or wiring; opt-in fixture omits observer");
+
+  // Items 7–9 exercise the authority and schema of the disposable database.
+  const sampleLedger = result[0].result.ledger.call_id;
+  const open = attempts.find(a => a.request.cost_session_id === id(2, 317));
+  assert.equal(started(open), "1");
+  for (const sameTransaction of [false, true]) {
+    const chosenCall = randomUUID();
+    const insert = `INSERT INTO public.model_call_ledgers(call_id,project_id,cost_session_id,task_id,stage,
+      provider,model,prompt_id,prompt_version,prompt_sha256,request_sha256,estimated_input_tokens,
+      reserved_output_tokens,estimated_cost_micro_usd,status)
+      SELECT '${chosenCall}',project_id,'${id(2,317)}',task_id,stage,provider,model,prompt_id,prompt_version,
+        prompt_sha256,request_sha256,estimated_input_tokens,reserved_output_tokens,estimated_cost_micro_usd,status
+      FROM public.model_call_ledgers WHERE call_id='${sampleLedger}'`;
+    const rollback = new Error("roll back the direct link probe");
+    await assert.rejects(wire(Date.now() + 5000, async conn => {
+      if (sameTransaction) await conn.query(insert);
+      const { rows: [entry] } = await conn.query("SELECT txid_current_snapshot()::text AS snapshot");
+      if (!sameTransaction) sql(insert); // A separate connection commits after the snapshot.
+      await conn.query("SET LOCAL ROLE app_runtime");
+      const { rows: [proof] } = await conn.query(`SELECT current_user, telemetry.link_dispatch_accounting(
+        $1,$2,$3,false,$4) AS linked`, [open.reservation_id, open.attempt_id, chosenCall, entry.snapshot]);
+      assert.equal(proof.current_user, "app_runtime");
+      assert.equal(proof.linked, true, "known trust limit: direct SQL can link a caller-chosen ledger");
+      await conn.query("RESET ROLE");
+      const { rows: [link] } = await conn.query("SELECT call_id FROM telemetry.accounting_links WHERE reservation_id=$1",
+        [open.reservation_id]);
+      assert.equal(link.call_id, chosenCall);
+      throw rollback;
+    }), error => error === rollback);
+    assert.equal(linked(open), "");
+    assert.equal(sql(`SELECT count(*) FROM public.model_call_ledgers WHERE call_id='${chosenCall}'`),
+      sameTransaction ? "0" : "1");
+  }
+  console.log("E2-4 item 7: app_runtime caller-selected link accepted in 75′(b) and case 84");
+
+  const ownAttempt = attempts.filter(a => a.request.cost_session_id === id(2,319))
+    .find(a => linked(a).startsWith(sampleLedger + "|"));
+  const foreignProject = id(1, 292);
+  const seedSettlement = (project, costSession, key, hmacDigit) => {
+    const invocation = randomUUID();
+    return `INSERT INTO telemetry.invocations(invocation_id,project_id,cost_session_id,binding_state,binding_reason,
+       provider,model,prompt_id,prompt_version,prompt_hmac_ref,key_version,mapping_id,binding_digest)
+      VALUES ('${invocation}','${project}','${costSession}','CALL_ONLY','execution-authority-unavailable',
+       'anthropic','${model}','prompt','1',repeat('${hmacDigit}',64),'${key}','UNVERIFIED',repeat('b',64));
+      INSERT INTO telemetry.settlements(project_id,invocation_id,ledger_call_id,ledger_outcome,settlement_digest)
+      VALUES ('${project}','${invocation}','${sampleLedger}','ALLOWED',repeat('e',64));`;
+  };
+  const evidence = `SELECT * FROM telemetry.read_dispatch_verification_evidence(
+    '${projectId}','${ownAttempt.reservation_id}','${ownAttempt.attempt_id}','${sampleLedger}')`;
+  sql(seedSettlement(foreignProject, id(2,292), "foreign-key-version", "d"));
+  await assert.rejects(transact(writer, evidence),
+    error => error.sqlState === "23514" && error.message.includes("DISPATCH_SETTLEMENT_PENDING"));
+  const ownSettlement = seedSettlement(projectId, id(2,319), "project-key-version", "c");
+  sql(ownSettlement);
+  const fingerprint = sql(`SELECT prompt_sha256 FROM public.model_call_ledgers WHERE call_id='${sampleLedger}'`);
+  assert.equal(await transact(writer, evidence), [fingerprint, "project-key-version", "prompt", "1", "c".repeat(64)].join("|"));
+  assert.equal(sql(`SELECT count(*) FROM telemetry.settlements WHERE ledger_call_id='${sampleLedger}'`), "2");
+  await assert.rejects(wire(Date.now() + 5000, conn => conn.simpleQuery(seedSettlement(projectId, id(2,319), "duplicate", "c"))),
+    error => error.sqlState === "23505");
+  console.log("E2-4 item 8: shared ledger ID across projects exists; verification reads only the matching project");
+
+  const updateFingerprint = `UPDATE public.model_call_ledgers SET prompt_sha256=repeat('f',64)
+    WHERE call_id=$1 RETURNING prompt_sha256`;
+  await assert.rejects(wire(Date.now() + 5000, conn => conn.query(updateFingerprint, [sampleLedger])),
+    /immutable/i);
+  const undoPrivilegedChange = new Error("roll back the privileged fixture change");
+  await assert.rejects(wire(Date.now() + 5000, async conn => {
+    await conn.query("SET LOCAL session_replication_role=replica");
+    const { rows } = await conn.query(updateFingerprint, [sampleLedger]);
+    assert.equal(rows[0].prompt_sha256, "f".repeat(64), "known trust limit: privileged trigger bypass");
+    throw undoPrivilegedChange;
+  }), error => error === undoPrivilegedChange);
+  assert.equal(sql(`SELECT prompt_sha256 FROM public.model_call_ledgers WHERE call_id='${sampleLedger}'`), fingerprint);
+  console.log("E2-4 item 9: 0037 rejects mutation normally; privileged bypass remains possible");
+
   console.log("E2-3: connection fence, reset recovery, rollback, aggregate parity and 3 in-process finalizers");
   console.log("E2-2: post-commit conversion, deadlines, retry, unresolved and guarded close");
   console.log("Managed dispatch fixture X1–X9: gates, exact identity, commit fence, permit and outcomes");

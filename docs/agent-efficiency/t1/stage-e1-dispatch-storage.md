@@ -160,3 +160,34 @@ The E2-3 regression queues a caller SAVEPOINT between the totals UPDATE and the 
 The concurrent test seeds and removes its disposable database with psql. Three overlapping fixture calls use in-process PostgreSQL connections for admission, prepare, start, finalize and conversion. Prepare and Start retry only PostgreSQL's explicit NOWAIT lock rejection within the original caller deadline. The provider barrier uses synthetic replies. Each result maps to its ledger and exact hold, and the test compares session totals, ledger sums, and project/task usage deltas.
 
 A single SQL statement for totals and the ledger/link pair remains deferred and unprobed. If production composition requires sharing the connection during the write segment, probe that statement separately on both PostgreSQL versions and bring the results back to Claude before choosing the shape.
+
+## E2-4 trust limits
+
+The managed-dispatch fixture in the existing PG16 and PG17 CI jobs pins the following behavior in a disposable database. Its synthetic callers, identities and privileges provide no new evidence about production deployment or operations.
+
+### 7. Direct SQL and ledger provenance
+
+The function can accept a caller-chosen ledger under `app_runtime` when the reservation and attempt checks pass and the chosen ledger was committed after the captured snapshot (75′(b)). It can also accept a ledger the current transaction inserted before capturing the snapshot (case 84). The fixture invokes the function directly in both schedules, checks the exact call ID linked, and rolls back the link. The connection fence controls competing queries during enrolled finalize. The two cases concern SQL authority outside that call site. A fixture caller provides no evidence about which production code or operator can use `app_runtime`.
+
+### 8. Settlement project scope
+
+The settlement FK references only the ledger call ID. The composite uniqueness constraint is on `(project_id, ledger_call_id)`. The reader follows the converted accounting link to a settlement by both keys, then follows that settlement's invocation ID. With only the other project's settlement present, the reader returns the stable pending error. With both projects' settlements present, it returns only the requested project's evidence. A same-project duplicate fails uniqueness. The fixture inserts the other project's row administratively, so this shows what the current schema permits and what the reader filters. It supplies no evidence about how production ingestion would create or handle such rows.
+
+### 9. Privileged ledger mutation
+
+Migration 0037's trigger rejects changes to immutable evidence during ordinary updates, including by a table owner with the trigger enabled as covered by the E1 test. A privileged login that bypasses trigger execution can still change that evidence. The E2 fixture observes both refusal with the trigger active and a successful privileged change inside a transaction it rolls back. Its administrative login says nothing about who will hold production DDL privileges, how they can assume them, or how their use will be audited.
+
+### 10. Accounting capability registration
+
+The migrated source database has no accounting registration in the CI fixture. The disposable test clone adds exactly one accounting registration, for its fixture guard and project. The disabled lifecycle calls the legacy executor, and the enabled lifecycle omits the observer even when the source executor has one. The source-reference check pins the fixture's definitions and exports without a production composition call site. These checks establish repository and fixture behavior. They do not establish what roles or registrations are present in any deployed environment.
+
+### Forward list
+
+| Item | Decision owner | Reopen when |
+| --- | --- | --- |
+| 7 | Production composition gathers evidence. Huynh decides any trust-model change. | A production caller is proposed and its call sites, raw SQL access, and role membership can be reviewed. |
+| 8 | Production composition reviews real ingestion. Huynh decides any cross-project trust-model change. | Production ingestion and reconciliation can show who writes settlements and how cross-project ledger references arise, or a proposed reader cannot retain the two-key binding. |
+| 9 | Huynh decides the operational trust boundary. | Production DB ownership, elevation and audit plans identify who can alter or disable the trigger and what evidence is available for their actions. |
+| 10 | Production composition proposes the registration. Huynh decides any change to the trust boundary. | Production accounting needs a named login and project scope, with deployment and revocation procedures available for review. |
+
+E3 owns recovery of unresolved holds after E2-2 exhausts its retries. The E2-3 one-statement alternative remains unprobed and deferred. Reopen it only if production composition requires sharing the connection during the write segment, then probe it separately.
