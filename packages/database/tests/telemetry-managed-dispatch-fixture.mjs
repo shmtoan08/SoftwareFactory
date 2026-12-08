@@ -8,6 +8,7 @@ import { buildPostgresPoolConfigFromEnv, PostgresControlPlaneRepository, Postgre
 import { LiveModelProviderClient, ManagedModelProviderExecutor, ModelProviderHttpError, PromptRegistry } from "../../adapter-sdk/src/index.ts";
 import { composeManagedDispatchFixture, DispatchSendPermit } from "../../adapter-sdk/src/managed-dispatch-fixture.ts";
 import { composeManagedSessionLifecycleFixture } from "../../adapter-sdk/src/managed-session-lifecycle-fixture.ts";
+import { composeManagedDispatchReconcilerFixture } from "../../adapter-sdk/src/managed-dispatch-reconciler-fixture.ts";
 import { deriveProtectedTemplateHmac } from "../../adapter-sdk/src/protected-template-hmac.ts";
 
 const source = process.env.PGDATABASE;
@@ -80,7 +81,7 @@ try {
       max_cost_micro_usd_per_request,session_token_budget,session_cost_budget_micro_usd)
     SELECT ('20000000-0000-0000-0000-000000000'||n)::uuid,'${projectId}','${taskId}',
       CASE WHEN n=301 THEN 1 ELSE 100 END,10000,1000,100000
-    FROM generate_series(301,321) n;`);
+    FROM generate_series(301,322) n;`);
 
   pool = new PostgresRuntimePool(buildPostgresPoolConfigFromEnv({ ...process.env, PGDATABASE: database }));
   const store = new PostgresControlPlaneRepository(pool);
@@ -643,12 +644,13 @@ try {
   assert.equal(observed, beforeDisabled + 1);
   assert.equal(sql(accountingRegistrations), `${guardRole}|${projectId}`);
   const fixtureReferences = execFileSync("git", [
-    "grep", "-lE", "managed-(dispatch|session-lifecycle)-fixture|composeManaged(Dispatch|SessionLifecycle)Fixture|withFixtureFinalizeOwnership",
+    "grep", "-lE", "managed-(dispatch(-reconciler)?|session-lifecycle)-fixture|composeManaged(Dispatch(Reconciler)?|SessionLifecycle)Fixture|withFixtureFinalizeOwnership",
     "--", "apps", "packages", ":!**/tests/**", ":!**/*.test.ts",
   ], { cwd: new URL("../../../", import.meta.url), encoding: "utf8" }).trim().split("\n").sort();
   assert.deepEqual(fixtureReferences, [
     "packages/adapter-sdk/src/index.ts",
     "packages/adapter-sdk/src/managed-dispatch-fixture.ts",
+    "packages/adapter-sdk/src/managed-dispatch-reconciler-fixture.ts",
     "packages/adapter-sdk/src/managed-session-lifecycle-fixture.ts",
     "packages/database/src/postgres-pool.ts",
   ], "fixture is exported but has no production composition call site");
@@ -728,6 +730,122 @@ try {
   assert.equal(sql(`SELECT prompt_sha256 FROM public.model_call_ledgers WHERE call_id='${sampleLedger}'`), fingerprint);
   console.log("E2-4 item 9: 0037 rejects mutation normally; privileged bypass remains possible");
 
+  // E3-1: one MVCC snapshot supplies work and checks close eligibility. Every
+  // conversion reuses E2's exact link lookup on a fresh deadline-bound host.
+  const scanRecovery = (session, deadline) => wire(deadline, async conn => {
+    const { rows: [snapshot] } = await conn.query(`
+      WITH holds AS (
+        SELECT r.reservation_id,a.call_id,a.converted_at,rr.released_at,
+          l.actual_total_tokens,l.actual_cost_micro_usd
+        FROM telemetry.dispatch_reservations r
+        LEFT JOIN telemetry.accounting_links a USING(project_id,reservation_id)
+        LEFT JOIN telemetry.dispatch_reservation_releases rr USING(project_id,reservation_id)
+        LEFT JOIN public.model_call_ledgers l ON l.project_id=a.project_id AND l.call_id=a.call_id
+        WHERE r.project_id=$1 AND r.cost_session_id=$2
+      )
+      SELECT
+        s.tokens_used_total >= COALESCE((SELECT sum(actual_total_tokens) FROM holds),0)
+          AND s.cost_used_micro_usd >= COALESCE((SELECT sum(actual_cost_micro_usd) FROM holds),0) AS completion,
+        s.tokens_used_total >= COALESCE((SELECT sum(actual_total_tokens) FROM holds WHERE converted_at IS NOT NULL),0)
+          AND s.cost_used_micro_usd >= COALESCE((SELECT sum(actual_cost_micro_usd) FROM holds WHERE converted_at IS NOT NULL),0) AS lower_bound,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('reservationId',reservation_id,'callId',call_id,
+          'status',CASE WHEN call_id IS NULL THEN 'orphan_hold'
+            WHEN converted_at IS NOT NULL AND released_at IS NOT NULL THEN 'converted' ELSE 'pending' END)
+          ORDER BY reservation_id) FROM holds WHERE released_at IS NULL OR call_id IS NOT NULL),'[]')::text AS holds
+      FROM public.model_cost_sessions s WHERE s.project_id=$1 AND s.cost_session_id=$2`,
+      [session.projectId, session.costSessionId]);
+    assert(snapshot, "missing fixture session");
+    assert.equal(snapshot.lower_bound, true, "converted-ledger lower bound");
+    return { holds: JSON.parse(snapshot.holds), completionPassed: snapshot.completion };
+  });
+  const conversionAttempts = [];
+  const recovery = {
+    scan: scanRecovery,
+    async convert(session, callId, deadline) {
+      conversionAttempts.push({ callId, deadline });
+      try {
+        return await ownedAccounting.convert(session, callId, deadline);
+      } catch (error) {
+        if (/^(Fixture host transaction|Read projection) deadline exceeded$/.test(error.message) ||
+          (error.sqlState === "57014" && error.message.includes("statement timeout"))) {
+          return { status: "incomplete", reason: "deadline" };
+        }
+        throw error;
+      }
+    },
+  };
+  const recoveryOptions = {
+    maxAttempts: 2, accounting: recovery,
+    deadline: phase => Date.now() + (phase === "conversion" ? 150 : 5000),
+  };
+  const blockedReconciler = composeManagedDispatchReconcilerFixture({ ...recoveryOptions, enabled: true });
+  const recoverySession = sessionFor(322);
+  const recoveryLifecycle = make({
+    inProcess: true,
+    lifecycle: { maxAttempts: recoveryOptions.maxAttempts, deadline: recoveryOptions.deadline,
+      accounting: { ...ownedAccounting, convert: recovery.convert,
+        async finalize(ledger, deadline) {
+          const result = await ownedAccounting.finalize(ledger, deadline);
+          unlock = await lockSession(322);
+          return result;
+        },
+      },
+    },
+  });
+  let stranded;
+  try {
+    stranded = await recoveryLifecycle.executeStructuredPrompt(request(322));
+    const hold = attempts.at(-1);
+    assert.deepEqual(stranded, { status: "incomplete", reason: "deadline", unresolved: [hold.reservation_id] });
+    assert.equal(state(hold), "1|0|0");
+    assert.equal(totals(322), "5|39");
+    assert.equal(conversionAttempts.splice(0).length, 2);
+
+    const disabled = composeManagedDispatchReconcilerFixture({
+      ...recoveryOptions, accounting: {
+        scan: async () => assert.fail("disabled fixture scanned"),
+        convert: async () => assert.fail("disabled fixture converted"),
+      },
+    });
+    assert.deepEqual(await disabled.reconcile(recoverySession), { status: "disabled" });
+    assert.deepEqual(await blockedReconciler.reconcile(recoverySession), {
+      status: "checked", eligibleToClose: false, outcomes: [{ reservationId: hold.reservation_id,
+        status: "unresolved", lastAttempt: { status: "incomplete", reason: "deadline" } }],
+    });
+    const refused = conversionAttempts.splice(0);
+    assert.equal(refused.length, 2);
+    assert(refused[1].deadline > refused[0].deadline, "every retry obtains a new host deadline");
+    assert.equal(state(hold), "1|0|0");
+    assert.equal(totals(322), "5|39");
+  } finally { await unlock?.(); unlock = undefined; }
+
+  const reconciler = composeManagedDispatchReconcilerFixture({
+    ...recoveryOptions, enabled: true, deadline: () => Date.now() + 5000,
+  });
+  const reservationId = stranded.unresolved[0];
+  const hold = attempts.at(-1);
+  const chosenOutsideDb = { ...recoverySession, reservationId: first.reservation_id,
+    callId: firstResult.ledger.call_id };
+  const recovered = { status: "checked", eligibleToClose: true, outcomes: [{ reservationId, status: "converted" }] };
+  assert.deepEqual(await reconciler.reconcile(chosenOutsideDb), recovered);
+  assert.equal(conversionAttempts.length, 1);
+  assert.equal(conversionAttempts[0].callId, linked(hold).split("|")[0]);
+  assert.equal(state(hold), "1|1|1");
+  assert.equal(totals(322), "5|39");
+  assert.equal(status(322), "ACTIVE", "eligibility never closes the session");
+  assert.deepEqual(await reconciler.reconcile(recoverySession), recovered);
+  assert.equal(conversionAttempts.length, 1, "already converted links do not invoke conversion");
+  assert.equal(totals(322), "5|39");
+
+  const orphanReservationId = unknownResult.unresolved[0];
+  assert.deepEqual(await reconciler.reconcile(sessionFor(314)), {
+    status: "checked", eligibleToClose: false, outcomes: [{ reservationId: orphanReservationId, status: "orphan_hold" }],
+  });
+  assert.equal(conversionAttempts.length, 1);
+  assert.equal(state({ reservation_id: orphanReservationId }), "0|0|0");
+  assert.equal(totals(314), "0|0");
+  assert.equal(status(314), "ACTIVE");
+  console.log("E3-1: disabled by default, bounded unresolved retry, exact-once recovery, completion, orphan hold reporting");
   console.log("E2-3: connection fence, reset recovery, rollback, aggregate parity and 3 in-process finalizers");
   console.log("E2-2: post-commit conversion, deadlines, retry, unresolved and guarded close");
   console.log("Managed dispatch fixture X1–X9: gates, exact identity, commit fence, permit and outcomes");

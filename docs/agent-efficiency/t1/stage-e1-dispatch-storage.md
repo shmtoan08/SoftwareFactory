@@ -191,3 +191,11 @@ The migrated source database has no accounting registration in the CI fixture. T
 | 10 | Production composition proposes the registration. Huynh decides any change to the trust boundary. | Production accounting needs a named login and project scope, with deployment and revocation procedures available for review. |
 
 E3 owns recovery of unresolved holds after E2-2 exhausts its retries. The E2-3 one-statement alternative remains unprobed and deferred. Reopen it only if production composition requires sharing the connection during the write segment, then probe it separately.
+
+## E3-1 fixture reconciliation
+
+The reconciler is opt-in and accepts only a project and cost session. It reads committed accounting links and hold/release state from the fixture database. Each conversion uses E2-2's exact ledger-link lookup and a fresh caller-supplied host transaction deadline. A deadline returns an `incomplete` attempt. After the retry limit, a still-pending link is reported as `unresolved`. Already converted links are reported as `converted` on repeat runs without another write.
+
+An unreleased hold without a link is reported as `orphan_hold` with its reservation ID. It stays reserved, including after an unknown transport outcome or a crash before finalize commits. The reconciler neither creates a ledger nor releases this hold. That policy requires a separate decision.
+
+A final database snapshot reports eligibility to close only when pending links and unreleased holds are absent and both token and cost totals cover the linked ledger actuals. Eligibility describes that snapshot. The reconciler never writes CLOSED, and TASK_BOUND and CLOSE remain locked. The existing conversion authority enforces the converted-ledger lower bound. The PostgreSQL fixture exercises both that bound and completion eligibility.
