@@ -81,7 +81,7 @@ try {
       max_cost_micro_usd_per_request,session_token_budget,session_cost_budget_micro_usd)
     SELECT ('20000000-0000-0000-0000-000000000'||n)::uuid,'${projectId}','${taskId}',
       CASE WHEN n=301 THEN 1 ELSE 100 END,10000,1000,100000
-    FROM generate_series(301,322) n;`);
+    FROM generate_series(301,328) n;`);
 
   pool = new PostgresRuntimePool(buildPostgresPoolConfigFromEnv({ ...process.env, PGDATABASE: database }));
   const store = new PostgresControlPlaneRepository(pool);
@@ -780,6 +780,7 @@ try {
   };
   const blockedReconciler = composeManagedDispatchReconcilerFixture({ ...recoveryOptions, enabled: true });
   const recoverySession = sessionFor(322);
+  const beforeRecovery = await aggregate();
   const recoveryLifecycle = make({
     inProcess: true,
     lifecycle: { maxAttempts: recoveryOptions.maxAttempts, deadline: recoveryOptions.deadline,
@@ -824,6 +825,7 @@ try {
   });
   const reservationId = stranded.unresolved[0];
   const hold = attempts.at(-1);
+  const recoveredHold = hold;
   const chosenOutsideDb = { ...recoverySession, reservationId: first.reservation_id,
     callId: firstResult.ledger.call_id };
   const recovered = { status: "checked", eligibleToClose: true, outcomes: [{ reservationId, status: "converted" }] };
@@ -846,6 +848,218 @@ try {
   assert.equal(totals(314), "0|0");
   assert.equal(status(314), "ACTIVE");
   console.log("E3-1: disabled by default, bounded unresolved retry, exact-once recovery, completion, orphan hold reporting");
+  // E3-2: durable outcomes are checked against both reservation state and
+  // ledger actuals. The only closure operation here is a read of eligibility.
+  const observedBeforeProof = observed;
+  const compareLifecycle = async (label, n, before, expected, expectedStatus, groups) => {
+    const session = sessionFor(n);
+    const result = await reconciler.reconcile(session);
+    const outcomes = Object.entries(groups).flatMap(([status, holds]) =>
+      holds.map(hold => ({ status, reservationId: hold.reservation_id })));
+    const byReservation = (a, b) => a.reservationId.localeCompare(b.reservationId);
+    assert.equal(result.status, "checked");
+    assert.deepEqual(result.outcomes.map(({ status, reservationId }) => ({ status, reservationId })).sort(byReservation),
+      outcomes.sort(byReservation));
+    for (const [disposition, holds] of Object.entries(groups)) {
+      for (const hold of holds) {
+        assert.equal(state(hold), { converted: "1|1|1", unresolved: "1|0|0", orphan_hold: "0|0|0" }[disposition]);
+      }
+    }
+    assert.equal(Number(holdCount(n)), outcomes.length, "every admitted hold is accounted for");
+    assert.equal(Number(sql(`SELECT count(*) FROM public.model_call_ledgers
+      WHERE project_id='${projectId}' AND cost_session_id='${id(2,n)}'`)),
+      outcomes.filter(o => o.status !== "orphan_hold").length, "each ledger has an exact link");
+    assert.equal(result.eligibleToClose, outcomes.every(o => o.status === "converted"));
+    assert.equal(status(n), expectedStatus);
+    // checked compares session totals, all ledger actuals and project/task
+    // usage. scanRecovery also independently checks the converted lower bound.
+    await checked(n, before, expected);
+    console.log(`E3-2 ${label}: ${totals(n)} tokens|micro-USD, ${result.outcomes.map(o => o.status).join(",")}, eligible=${result.eligibleToClose}`);
+    return result;
+  };
+  const proofOptions = { inProcess: true, lifecycle: { ...limits, accounting: ownedAccounting } };
+  // (c) extends the real 16c/recovery schedule above with the common accounting
+  // and eligibility assertions. The outstanding link and retries were checked there.
+  await compareLifecycle("9(c)", 322, beforeRecovery, [5,39], "ACTIVE", { converted: [recoveredHold] });
+
+  const beforeSuccess = await aggregate();
+  assert.equal((await make(proofOptions).executeStructuredPrompt(request(323))).status, "converted");
+  await compareLifecycle("9(a)", 323, beforeSuccess, [5,39], "ACTIVE", { converted: [attempts.at(-1)] });
+
+  const beforeExhausted = await aggregate();
+  const afterAdmission = make({ ...proofOptions, async reply() {
+    const binding = attempts.at(-1);
+    assert.equal(started(binding), "1");
+    assert.equal(status(324), "ACTIVE");
+    // Fixture-only state change between the acknowledged start and finalize.
+    sql(`UPDATE public.model_cost_sessions SET status='EXHAUSTED' WHERE cost_session_id='${id(2,324)}'`);
+    return { kind: "completed", response };
+  } });
+  await assert.rejects(afterAdmission.executeStructuredPrompt(request(324)), { name: "CostBudgetExceededError" });
+  const exhaustedHold = attempts.at(-1);
+  assert.match(linked(exhaustedHold), /\|BLOCKED_POSTCALL\|5$/);
+  assert.equal(sql(`SELECT totals_applied FROM telemetry.accounting_links
+    WHERE reservation_id='${exhaustedHold.reservation_id}'`), "f");
+  await compareLifecycle("9(b)", 324, beforeExhausted, [5,39], "EXHAUSTED", { converted: [exhaustedHold] });
+
+  const beforeAged = await aggregate();
+  const aged = { reservation_id: randomUUID() };
+  // Seed a historical unreleased hold in the disposable database. The normal
+  // Reserve path uses a server-issued five-minute expiry and never backdates it.
+  sql(`INSERT INTO telemetry.dispatch_reservations(project_id,reservation_id,attempt_id,logical_invocation_id,
+    attempt_ordinal,cost_session_id,reserved_tokens,reserved_micro_usd,reserved_at,expires_at,lease_id,lease_epoch)
+    VALUES('${projectId}','${aged.reservation_id}',gen_random_uuid(),gen_random_uuid(),1,'${id(2,325)}',
+      5,39,clock_timestamp()-interval '2 days',clock_timestamp()-interval '1 day','${leaseId}',1)`);
+  const agedResult = await compareLifecycle("9(d)", 325, beforeAged, [0,0], "ACTIVE", { orphan_hold: [aged] });
+  assert.deepEqual(await reconciler.reconcile(sessionFor(325)), agedResult);
+
+  const beforeContention = await aggregate();
+  const secondAtProvider = Promise.withResolvers();
+  const allowSecondFinalize = Promise.withResolvers();
+  const waitingFinalize = Promise.withResolvers();
+  const boundedProbe = async (promise, label) => {
+    const timeout = new AbortController();
+    try {
+      return await Promise.race([promise, delay(12000, undefined, { signal: timeout.signal, ref: false })
+        .then(() => { throw new Error(`fixture did not reach ${label}`); })]);
+    } finally { timeout.abort(); }
+  };
+  const secondRun = make({
+    ...proofOptions,
+    async reply() {
+      secondAtProvider.resolve();
+      await allowSecondFinalize.promise;
+      return { kind: "completed", response };
+    },
+    lifecycle: { ...limits, accounting: { ...ownedAccounting,
+      finalize: (ledger, deadline) => pool.withFixtureHostDeadline(deadline, () =>
+        pool.withRlsTransaction(hostSession, async conn => {
+          const { rows: [backend] } = await conn.query("SELECT pg_backend_pid() AS pid");
+          waitingFinalize.resolve(backend.pid);
+          return finalizeOwned(ledger);
+        })),
+    } },
+  }).executeStructuredPrompt(request(326));
+  // Attach failure handlers before awaiting barriers.
+  const secondSettled = secondRun.then(value => ({ value }), error => ({ error }));
+  let firstContention;
+  try {
+    await boundedProbe(Promise.race([secondAtProvider.promise, secondRun]), "second provider");
+    const firstRun = make({ ...proofOptions, lifecycle: {
+      ...limits, deadline: recoveryOptions.deadline,
+      accounting: { ...ownedAccounting, convert: recovery.convert,
+        async finalize(ledger, deadline) {
+          const result = await ownedAccounting.finalize(ledger, deadline);
+          unlock = await lockSession(326);
+          allowSecondFinalize.resolve();
+          const pid = await boundedProbe(Promise.race([waitingFinalize.promise, secondRun]), "second finalize");
+          const until = Date.now() + 5000;
+          for (;;) {
+            const blocked = await wire(until, conn => conn.query(
+              "SELECT cardinality(pg_blocking_pids($1)) > 0 AS blocked", [pid]));
+            if (blocked.rows[0].blocked) break;
+            if (Date.now() >= until) throw new Error("second finalizer never waited on the session lock");
+            await delay(20);
+          }
+          return result;
+        },
+      },
+    } }).executeStructuredPrompt(request(326));
+    firstContention = await boundedProbe(firstRun, "first lifecycle retry limit");
+    const [strandedHold, waitingHold] = attempts.filter(a => a.request.cost_session_id === id(2,326)).reverse();
+    assert.deepEqual(firstContention, { status: "incomplete", reason: "deadline",
+      unresolved: [strandedHold.reservation_id, waitingHold.reservation_id].sort() });
+    const callsBeforeSaturation = conversionAttempts.length;
+    const saturation = await boundedProbe(blockedReconciler.reconcile(sessionFor(326)), "reconciler retry limit");
+    assert.deepEqual(saturation.outcomes.sort((a,b) => a.reservationId.localeCompare(b.reservationId)),
+      [{ reservationId: strandedHold.reservation_id, status: "unresolved", lastAttempt: { status: "incomplete", reason: "deadline" } },
+        { reservationId: waitingHold.reservation_id, status: "orphan_hold" }]
+        .sort((a,b) => a.reservationId.localeCompare(b.reservationId)));
+    assert.equal(saturation.eligibleToClose, false);
+    assert.equal(conversionAttempts.length - callsBeforeSaturation, 2);
+    assert.equal(state(strandedHold), "1|0|0");
+    assert.equal(state(waitingHold), "0|0|0");
+    await checked(326, beforeContention, [5,39]);
+  } finally {
+    allowSecondFinalize.resolve();
+    await unlock?.();
+    unlock = undefined;
+    await secondSettled;
+  }
+  assert.equal((await secondRun).status, "converted");
+  await compareLifecycle("9(e)", 326, beforeContention, [10,78], "ACTIVE", {
+    converted: attempts.filter(a => a.request.cost_session_id === id(2,326)),
+  });
+
+  const beforeCrash = await aggregate();
+  const crashAfterCommit = new Error("fixture crash after finalize commit");
+  const crashBeforeCommit = new Error("fixture crash before finalize");
+  const crashing = (point, finalize) => make({ ...proofOptions, lifecycle: {
+    ...limits, accounting: { ...ownedAccounting, finalize, convert() { assert.fail("conversion ran after a crash"); } },
+  } }).executeStructuredPrompt(request(327)).then(
+    () => assert.fail("crashed lifecycle returned a result"), error => assert.equal(error, point));
+  await crashing(crashAfterCommit, async (ledger, deadline) => {
+    await ownedAccounting.finalize(ledger, deadline);
+    throw crashAfterCommit;
+  });
+  const committedCrash = attempts.at(-1);
+  assert.equal(state(committedCrash), "1|0|0");
+  await crashing(crashBeforeCommit, () => { throw crashBeforeCommit; });
+  const unlinkedCrash = attempts.at(-1);
+  assert.equal(started(unlinkedCrash), "1");
+  assert.equal(state(unlinkedCrash), "0|0|0");
+  await checked(327, beforeCrash, [5,39]);
+  await compareLifecycle("9(f)", 327, beforeCrash, [5,39], "ACTIVE", {
+    converted: [committedCrash], orphan_hold: [unlinkedCrash],
+  });
+
+  const beforeOverlap = await aggregate();
+  const allStarted = Promise.withResolvers();
+  const firstCommitted = Promise.withResolvers();
+  const otherProviders = Promise.withResolvers();
+  const lifecycleConversion = Promise.withResolvers();
+  let overlapArrivals = 0;
+  const overlapping = Array.from({ length: 3 }, (_, index) => make({
+    ...proofOptions,
+    async reply() {
+      if (++overlapArrivals === 3) allStarted.resolve();
+      await allStarted.promise;
+      if (index !== 0) await otherProviders.promise;
+      return { kind: "completed", response };
+    },
+    lifecycle: { ...limits, accounting: { ...ownedAccounting,
+      async finalize(ledger, deadline) {
+        const result = await ownedAccounting.finalize(ledger, deadline);
+        if (index === 0) {
+          firstCommitted.resolve(ledger.reservation_identity.reservation_id);
+          await lifecycleConversion.promise;
+        }
+        return result;
+      },
+    } },
+  }).executeStructuredPrompt(request(328)));
+  const finishedOverlap = Promise.all(overlapping);
+  const settledOverlap = Promise.allSettled(overlapping);
+  try {
+    const committedId = await boundedProbe(Promise.race([firstCommitted.promise, finishedOverlap]), "first overlap commit");
+    const holds = attempts.filter(a => a.request.cost_session_id === id(2,328));
+    await compareLifecycle("10 interleaved", 328, beforeOverlap, [5,39], "ACTIVE", {
+      converted: holds.filter(h => h.reservation_id === committedId),
+      orphan_hold: holds.filter(h => h.reservation_id !== committedId),
+    });
+  } finally {
+    allStarted.resolve();
+    otherProviders.resolve();
+    lifecycleConversion.resolve();
+    await settledOverlap;
+  }
+  const overlapResults = await finishedOverlap;
+  assert(overlapResults.every(result => result.status === "converted"));
+  assert.equal(new Set(overlapResults.map(result => result.result.ledger.call_id)).size, 3);
+  await compareLifecycle("10 final", 328, beforeOverlap, [15,117], "ACTIVE", {
+    converted: attempts.filter(a => a.request.cost_session_id === id(2,328)),
+  });
+  assert.equal(observed, observedBeforeProof, "E3-2 fixture never enables observer hooks");
   console.log("E2-3: connection fence, reset recovery, rollback, aggregate parity and 3 in-process finalizers");
   console.log("E2-2: post-commit conversion, deadlines, retry, unresolved and guarded close");
   console.log("Managed dispatch fixture X1–X9: gates, exact identity, commit fence, permit and outcomes");

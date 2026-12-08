@@ -199,3 +199,11 @@ The reconciler is opt-in and accepts only a project and cost session. It reads c
 An unreleased hold without a link is reported as `orphan_hold` with its reservation ID. It stays reserved, including after an unknown transport outcome or a crash before finalize commits. The reconciler neither creates a ledger nor releases this hold. That policy requires a separate decision.
 
 A final database snapshot reports eligibility to close only when pending links and unreleased holds are absent and both token and cost totals cover the linked ledger actuals. Eligibility describes that snapshot. The reconciler never writes CLOSED, and TASK_BOUND and CLOSE remain locked. The existing conversion authority enforces the converted-ledger lower bound. The PostgreSQL fixture exercises both that bound and completion eligibility.
+
+## E3-2 fixture lifecycle proof
+
+The PostgreSQL 16 and 17 managed-dispatch fixture checks six schedules: success, an EXHAUSTED transition after admission, conversion deadline followed by recovery, a historical unreleased hold, retries with a held session lock, and injected failures before finalize and between its commit and conversion. In the lock case, the fixture observes a second finalizer waiting in PostgreSQL. Recovery reports its bounded retries before the lock is released, then both attempts reach a consistent final state.
+
+Each case checks session totals against ledger actuals and project/task usage. The reconciler's scan checks the converted-ledger lower bound in both columns. Every reservation is accounted for with its persisted link and release state, an unresolved report, or an orphan hold report. The eligibility check leaves the session status intact. An expired or crashed hold without a link remains reserved.
+
+The concurrent schedule interleaves reconciliation after the first of three overlapping lifecycles commits finalize, while the other two have started. At that point the reconciler converts one link and reports the two unlinked holds. The three lifecycles then finish with three ledgers, three converted links and three releases, totaling 15 tokens and 117 µUSD.
