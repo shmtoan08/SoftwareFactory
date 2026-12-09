@@ -58,11 +58,32 @@ try {
   await new DispatchSettlementVerifier(store, {
     environment: "fixture", resolve: async () => Buffer.alloc(32, 7),
   }).verify(identity);
+  // Commit a takeover before settlement. Prepare's original identity is
+  // immutable and TERMINAL must remain on that attempt after the lease moves.
+  execFileSync("psql", args, {
+    input: `BEGIN;
+    UPDATE public.task_leases SET status='REVOKED',revoked_at=clock_timestamp()
+      WHERE lease_id='40000000-0000-0000-0000-000000000291';
+    INSERT INTO public.task_leases(lease_id,project_id,task_id,attempt_no,lease_epoch,worker_id,task_execution_idempotency_key,expires_at,status)
+    VALUES('40000000-0000-0000-0000-000000000299','${projectId}',
+      '30000000-0000-0000-0000-000000000291',2,2,'fixture',repeat('e',64),clock_timestamp()+interval '1 hour','ACTIVE');
+    UPDATE public.tasks SET active_lease_id='40000000-0000-0000-0000-000000000299',active_lease_epoch=2
+      WHERE task_id='30000000-0000-0000-0000-000000000291';
+    COMMIT;`, timeout: 10000,
+  });
   assert.equal(await store.settle(reservationId, attemptId), callId);
   assert.equal(await store.settle(reservationId, attemptId), callId);
   await assert.rejects(store.settle(secondReservation, secondAttempt), /DISPATCH_SETTLEMENT_PENDING/);
   await assert.rejects(store.settle(secondReservation, attemptId), /DISPATCH_BINDING_CONFLICT/);
   assert.equal(outcomeCounts(), "1|1");
+  const binding = execFileSync("psql", args, {
+    input: `SELECT t.active_lease_epoch,d.lease_epoch,d.generation_ref,e.ledger_call_id
+      FROM telemetry.dispatch_events e JOIN telemetry.dispatch_attempts d USING(project_id,attempt_id)
+      JOIN public.tasks t USING(project_id,task_id)
+      WHERE e.kind='TERMINAL' AND e.attempt_id='${attemptId}';`,
+    encoding: "utf8", timeout: 10000,
+  }).trim();
+  assert.equal(binding, `2|1|1|${callId}`);
   console.log("PostgreSQL dispatch service: exact identity, HMAC rejection, certificate isolation and verified settlement/replay");
 } finally {
   try {

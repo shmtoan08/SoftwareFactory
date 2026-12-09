@@ -81,7 +81,7 @@ try {
       max_cost_micro_usd_per_request,session_token_budget,session_cost_budget_micro_usd)
     SELECT ('20000000-0000-0000-0000-000000000'||n)::uuid,'${projectId}','${taskId}',
       CASE WHEN n=301 THEN 1 ELSE 100 END,10000,1000,100000
-    FROM generate_series(301,328) n;`);
+    FROM generate_series(301,332) n;`);
 
   pool = new PostgresRuntimePool(buildPostgresPoolConfigFromEnv({ ...process.env, PGDATABASE: database }));
   const store = new PostgresControlPlaneRepository(pool);
@@ -148,7 +148,7 @@ try {
     }
   };
 
-  const make = ({ reply = { kind: "completed", response }, onStart, reserveReceipt, lifecycle, inProcess = false } = {}) =>
+  const make = ({ reply = { kind: "completed", response }, onStart, beforeStart, reserveReceipt, lifecycle, inProcess = false } = {}) =>
     (lifecycle ? composeManagedSessionLifecycleFixture : composeManagedDispatchFixture)(original, {
       ...lifecycle,
       enabled: true,
@@ -166,6 +166,7 @@ try {
         },
         async start(binding) {
           events.push("start");
+          if (beforeStart) await beforeStart(binding);
           const result = await (inProcess ? transact : callSql)(writer, startSql(binding));
           const receipt = onStart ? await onStart(binding) : undefined;
           events.push("ack");
@@ -1060,6 +1061,55 @@ try {
     converted: attempts.filter(a => a.request.cost_session_id === id(2,328)),
   });
   assert.equal(observed, observedBeforeProof, "E3-2 fixture never enables observer hooks");
+  // M-1a: deliberately lose the Start adapter's database connection before
+  // submitting Start. This is distinct from a lost commit acknowledgement.
+  const beforeOutage = await aggregate();
+  const beforeAuthority = pauseSnapshot();
+  let outageSends = 0;
+  await assert.rejects(make({
+    ...proofOptions,
+    beforeStart: () => wire(Date.now() + 5000, conn => conn.query("SELECT pg_terminate_backend(pg_backend_pid())")),
+    reply() { outageSends++; return { kind: "completed", response }; },
+  }).executeStructuredPrompt(request(329)), /terminating connection|closed|57P01|ECONNRESET/i);
+  const outage = attempts.at(-1);
+  assert.equal(outageSends, 0);
+  assert.equal(started(outage), "0");
+  assert.equal(state(outage), "0|0|0");
+  assert.equal(holdCount(329), "1");
+  assert.equal(pauseSnapshot(), beforeAuthority);
+  await compareLifecycle("M-1a DB loss before Start", 329, beforeOutage, [0,0], "ACTIVE", { orphan_hold: [outage] });
+
+  // The disposable DB has no schema at the expected name during this probe.
+  // Restore it before reading back the persistent state.
+  let absentSchemaSends = 0;
+  sql("ALTER SCHEMA telemetry RENAME TO m1a_hidden_telemetry");
+  try {
+    await assert.rejects(make({ ...proofOptions,
+      reply() { absentSchemaSends++; return { kind: "completed", response }; },
+    }).executeStructuredPrompt(request(330)), error => error.sqlState === "3F000" || error.sqlState === "42883");
+  } finally {
+    sql("ALTER SCHEMA m1a_hidden_telemetry RENAME TO telemetry");
+  }
+  assert.equal(absentSchemaSends, 0);
+  assert.equal(holdCount(330), "0");
+  assert.equal(totals(330), "0|0");
+
+  const legacyStart = performance.now();
+  await original.executeStructuredPrompt(request(332));
+  const legacyElapsed = performance.now() - legacyStart;
+  assert.equal(holdCount(332), "0");
+  assert.equal(totals(332), "5|39");
+
+  const terminalBefore = observed;
+  const beforeDuration = performance.now();
+  const timing = await make(proofOptions).executeStructuredPrompt(request(331));
+  const elapsed = performance.now() - beforeDuration;
+  assert.equal(timing.status, "converted");
+  assert.equal(state(attempts.at(-1)), "1|1|1");
+  assert.equal(totals(331), "5|39");
+  assert.equal(observed, terminalBefore);
+  console.log(`M-1a fixture wall time: legacy ${legacyElapsed.toFixed(1)} ms, managed ${elapsed.toFixed(1)} ms, delta ${(elapsed - legacyElapsed).toFixed(1)} ms (one paired sample; no threshold)`);
+  console.log("M-1a absence and pre-start connection loss: zero sends, no accounting effects");
   console.log("E2-3: connection fence, reset recovery, rollback, aggregate parity and 3 in-process finalizers");
   console.log("E2-2: post-commit conversion, deadlines, retry, unresolved and guarded close");
   console.log("Managed dispatch fixture X1–X9: gates, exact identity, commit fence, permit and outcomes");

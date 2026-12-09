@@ -112,6 +112,13 @@ test("T1-D pins the external model CLI dispatch surfaces and their current guard
   assert.match(daemon, /this\.sandboxBackend\.spawnRealProcessInSandbox\(\{/);
 });
 
+test("M-1a pins generic adapter preparation entry points as outside the managed fixture", () => {
+  assert.deepEqual(matchingLines(/\.prepareInvocation\s*\(/), [
+    "packages/wna/src/daemon.ts|const plan = await adapter.prepareInvocation(agentCtx);",
+    "packages/wna/src/worker-endpoint-runner.ts|const plan = await this.config.adapter.prepareInvocation(ctx); signal.throwIfAborted();",
+  ]);
+});
+
 test("T1-D proves telemetry is not production-wired and TASK_BOUND remains disabled", () => {
   assert.deepEqual(matchingLines(/new CallTelemetryObserver\s*\(/), []);
 

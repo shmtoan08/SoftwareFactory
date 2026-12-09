@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const source = process.env.PGDATABASE;
 assert(source);
 const database = `sf_m6c3_a_dispatch_${randomBytes(8).toString("hex")}`;
-const args = ["-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", database];
+const args = ["-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", database];
 const sql = (input) => execFileSync("psql", args, { input, encoding: "utf8", timeout: 10000 });
 const project = "10000000-0000-0000-0000-000000000291";
 const task = "30000000-0000-0000-0000-000000000291";
@@ -18,7 +18,15 @@ const start = `SELECT telemetry.start_dispatch_attempt('${project}','80000000-00
 const writer = "SET SESSION AUTHORIZATION sf_dispatch_writer_fixture; SET ROLE telemetry_dispatch_writer;";
 const recovery = "SET SESSION AUTHORIZATION sf_dispatch_recovery_fixture; SET ROLE telemetry_dispatch_recovery;";
 const release = `SELECT telemetry.release_expired_dispatch_reservation('${project}','${reservation}');`;
-const update = `UPDATE public.tasks SET active_lease_epoch=2 WHERE task_id='${task}';`;
+const nextLease = "40000000-0000-0000-0000-000000000299";
+const nextReservation = "70000000-0000-0000-0000-000000000297";
+const nextAttempt = "80000000-0000-0000-0000-000000000297";
+const prepare = `SELECT telemetry.prepare_dispatch_attempt('${project}','${nextReservation}',
+  '60000000-0000-0000-0000-000000000291','${task}','${lease}',1,'anthropic','fixture','prompt','1',repeat('a',64),'1');`;
+const takeover = `UPDATE public.task_leases SET status='REVOKED',revoked_at=clock_timestamp() WHERE lease_id='${lease}';
+  INSERT INTO public.task_leases(lease_id,project_id,task_id,attempt_no,lease_epoch,worker_id,status,task_execution_idempotency_key,expires_at)
+   VALUES('${nextLease}','${project}','${task}',2,2,'fixture','ACTIVE',repeat('e',64),clock_timestamp()+interval '1 hour');
+  UPDATE public.tasks SET active_lease_id='${nextLease}',active_lease_epoch=2 WHERE task_id='${task}';`;
 
 let seeded = false;
 let holder;
@@ -62,13 +70,39 @@ try {
   expectState(writer, start.replace("SELECT ", "PERFORM "), "lock_not_available");
   await releaseTaskLock("ROLLBACK");
 
+  // Two creators contend on a durable reservation before its first Prepare.
+  sql(`INSERT INTO telemetry.dispatch_reservations(project_id,reservation_id,attempt_id,logical_invocation_id,
+     attempt_ordinal,cost_session_id,reserved_tokens,reserved_micro_usd,expires_at,lease_id,lease_epoch)
+    SELECT project_id,'${nextReservation}','${nextAttempt}',gen_random_uuid(),1,cost_session_id,
+     reserved_tokens,reserved_micro_usd,expires_at,lease_id,lease_epoch
+    FROM telemetry.dispatch_reservations WHERE reservation_id='${reservation}';`);
+  const finalizePrepare = await occupy(`${writer}
+${prepare}`);
+  expectState(writer, prepare.replace("SELECT ", "PERFORM "), "lock_not_available");
+  await finalizePrepare("COMMIT");
+  assert.equal(sql(`${writer}
+${prepare}`).trim(), nextAttempt);
+  assert.equal(sql(`SELECT count(*) FROM telemetry.dispatch_events WHERE attempt_id='${nextAttempt}' AND kind='PREPARED';`).trim(), "1");
+
   const finishStart = await occupy(`${writer}\n${start}`);
   expectState(recovery, release.replace("SELECT ", "PERFORM "), "lock_not_available");
-  expectState("SET lock_timeout='150ms';", update, "lock_not_available");
+  expectState(writer, start.replace("SELECT ", "PERFORM "), "lock_not_available");
+  expectState("SET lock_timeout='150ms';", takeover, "lock_not_available");
   await finishStart("COMMIT");
 
+  assert.equal(sql(`${writer}
+${start}`).trim(), "duplicate");
   expectState(`BEGIN ISOLATION LEVEL REPEATABLE READ; ${recovery}`, release.replace("SELECT ", "PERFORM "), "invalid_parameter_value");
-  sql(update);
+  // Takeover wins for the other prepared attempt. Test both the overlapping
+  // lock rejection and the invariant after its transaction commits.
+  const staleStart = `PERFORM telemetry.start_dispatch_attempt('${project}','${nextAttempt}','${lease}',1);`;
+  const finishTakeover = await occupy(takeover);
+  expectState(writer, staleStart, "lock_not_available");
+  await finishTakeover("COMMIT");
+  expectState(writer, staleStart, "check_violation");
+  expectState(writer, prepare.replace("SELECT ", "PERFORM "), "check_violation");
+  assert.equal(sql(`SELECT count(*) FROM telemetry.dispatch_events WHERE attempt_id='${nextAttempt}' AND kind='DISPATCH_STARTED';`).trim(), "0");
+  assert.equal(sql(`SELECT lease_id||'|'||lease_epoch||'|'||generation_ref FROM telemetry.dispatch_attempts WHERE attempt_id='${nextAttempt}';`).trim(), `${lease}|1|1`);
   expectState(writer, start.replace("SELECT ", "PERFORM "), "check_violation");
   assert.equal(sql("SELECT count(*) FROM telemetry.dispatch_events WHERE attempt_id='80000000-0000-0000-0000-000000000296' AND kind='DISPATCH_STARTED';").trim(), "1");
   console.log("Dispatch fence row-lock, reservation contention and stale generation checks passed.");
