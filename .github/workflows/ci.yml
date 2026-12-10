@@ -2741,6 +2741,14 @@ jobs:
           node packages/database/tests/telemetry-dispatch-settlement-service.mjs
           node packages/database/tests/telemetry-dispatch-settlement-memory.mjs
           node packages/database/tests/telemetry-managed-dispatch-fixture.mjs
+          close_contract_query="SELECT md5(string_agg(pg_get_functiondef(p.oid), '' ORDER BY p.oid)) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='telemetry' AND p.proname IN ('register_call','close_lifecycle','close_lifecycle_c2_legacy')"
+          old_close_contract="$(psql -XAt -v ON_ERROR_STOP=1 -c "$close_contract_query")"
+          sed '$s/^COMMIT;$/ROLLBACK;/' packages/database/migrations/0038_t1_gated_lifecycle_close.sql | psql -v ON_ERROR_STOP=1
+          test "$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT to_regclass('telemetry.lifecycle_close_gates') IS NULL")" = t
+          psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0038_t1_gated_lifecycle_close.sql
+          psql -v ON_ERROR_STOP=1 -f packages/database/migrations/0038_t1_gated_lifecycle_close.sql
+          test "$(psql -XAt -v ON_ERROR_STOP=1 -c "$close_contract_query")" = "$old_close_contract"
+          psql -v ON_ERROR_STOP=1 -f packages/database/tests/telemetry-gated-close.sql
 
       - name: Execute Full Test Suite
         env:
