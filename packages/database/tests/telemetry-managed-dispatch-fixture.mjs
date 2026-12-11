@@ -64,6 +64,72 @@ const pauseSnapshot = () => sql(`SELECT
  (SELECT row_to_json(t) FROM public.tasks t WHERE task_id='${taskId}'),
  (SELECT count(*) FROM public.budget_denial_intents WHERE project_id='${projectId}')`);
 
+// This authority and its opaque receipts belong only to the fixture caller.
+function composeRouteEnrollmentFixture({ enabled = false, readCurrent, authenticated }) {
+  if (!enabled) return undefined;
+  const bindingFields = ["project", "lifecycle", "task", "execution", "lease", "epoch",
+    "generation", "routeVersion", "attempt"];
+  return (route, receipt, effect) => {
+    const bound = authenticated.get(receipt);
+    if (!bound || bindingFields.some(field => bound[field] == null)) return "missing_context";
+    if (bound.route !== route || route !== "managed") return "route_denied";
+    const current = readCurrent();
+    if (!current || bindingFields.some(field => bound[field] !== current[field])) {
+      return "binding_denied";
+    }
+    effect(current.attempt);
+    return "allowed";
+  };
+}
+
+function assertRouteEnrollment(snapshot) {
+  const authenticated = new WeakMap();
+  const issueReceipt = binding => {
+    const receipt = Object.freeze({});
+    authenticated.set(receipt, Object.freeze({ ...binding }));
+    return receipt;
+  };
+  const current = Object.freeze({
+    route: "managed", project: projectId, lifecycle: lifecycleId, task: taskId,
+    execution: id(7, 291), lease: leaseId, epoch: 2, generation: 2,
+    routeVersion: 2, attempt: id(8, 291),
+  });
+  const authority = { authenticated, readCurrent: () => current };
+  assert.equal(composeRouteEnrollmentFixture(authority), undefined);
+  const gate = composeRouteEnrollmentFixture({ ...authority, enabled: true });
+  const calls = [];
+  const stub = (route, receipt) => gate(route, receipt, attempt => {
+    if (route === "generic-daemon" || route === "external-worker") {
+      calls.push(["prepare", attempt], ["provider", attempt], ["spawn", attempt]);
+    } else if (route === "cli-background") {
+      calls.push(["spawn", attempt]);
+    } else {
+      calls.push(["provider", attempt]);
+    }
+  });
+  const before = snapshot();
+  const routes = ["managed", "generic-daemon", "external-worker", "direct-review", "cli-background"];
+  for (const route of routes) {
+    assert.equal(stub(route), "missing_context", route);
+  }
+  for (const route of [...routes.slice(1), "new-route"]) {
+    assert.equal(stub(route, issueReceipt({ ...current, route })), "route_denied", route);
+  }
+  assert.equal(stub("direct-review", issueReceipt(current)), "route_denied", "receipt is route-bound");
+  assert.equal(stub("managed", { ...current }), "missing_context", "route claims cannot mint receipts");
+  for (const field of Object.keys(current).filter(field => field !== "route")) {
+    assert.equal(stub("managed", issueReceipt({ ...current, [field]: undefined })), "missing_context", field);
+    const mismatch = typeof current[field] === "number" ? 1 : id(9, 291);
+    assert.equal(stub("managed", issueReceipt({ ...current, [field]: mismatch })), "binding_denied", field);
+  }
+  assert.deepEqual(calls, [], "denials never prepare, send or spawn");
+  assert.equal(snapshot(), before, "denials leave journal, holds, links and ledger untouched");
+  assert.equal(stub("managed", issueReceipt(current)), "allowed");
+  assert.deepEqual(calls, [["provider", current.attempt]]);
+  assert.equal(snapshot(), before, "managed stub invokes only the fake provider");
+  console.log("N-1 route enrollment model: five missing contexts, individual binding mismatches, default deny, one managed stub send");
+}
+
 let created = false;
 let pool;
 try {
@@ -82,6 +148,12 @@ try {
     SELECT ('20000000-0000-0000-0000-000000000'||n)::uuid,'${projectId}','${taskId}',
       CASE WHEN n=301 THEN 1 ELSE 100 END,10000,1000,100000
     FROM generate_series(301,332) n;`);
+
+  assertRouteEnrollment(() => sql(`SELECT
+    (SELECT count(*) FROM telemetry.dispatch_events WHERE kind='DISPATCH_STARTED'),
+    (SELECT count(*) FROM telemetry.dispatch_reservations),
+    (SELECT count(*) FROM telemetry.accounting_links),
+    (SELECT count(*) FROM public.model_call_ledgers)`));
 
   pool = new PostgresRuntimePool(buildPostgresPoolConfigFromEnv({ ...process.env, PGDATABASE: database }));
   const store = new PostgresControlPlaneRepository(pool);
