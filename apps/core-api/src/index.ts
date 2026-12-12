@@ -17,6 +17,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { types } from "node:util";
 import {
   type AgentOrgRole,
@@ -2472,8 +2473,19 @@ export class CoreApiService {
       },
       async () => {
         const project = await this.store.getProjectById(projectId);
-        const resolvedRepoPath = input.repo_path ?? project?.repo_bare_path;
-        const hasRealGitRepo = this.isRealGitRepoOnDisk(resolvedRepoPath, input.git_dir);
+        const registeredRepoPath = project?.repo_bare_path;
+        if (!registeredRepoPath?.trim()) {
+          throw new PostgresRlsError("42501", "CAS merge requires a registered project repository");
+        }
+        // Legacy hints can confirm the registered destination, but never select it.
+        if (
+          (input.repo_path !== undefined && input.repo_path !== registeredRepoPath) ||
+          (input.git_dir !== undefined && input.git_dir !== registeredRepoPath)
+        ) {
+          throw new PostgresRlsError("42501", "CAS merge repository must match the registered project repository");
+        }
+        const resolvedRepoPath = resolve(registeredRepoPath);
+        const hasRealGitRepo = this.isRealGitRepoOnDisk(resolvedRepoPath, resolvedRepoPath);
         if (input.require_real_git && !hasRealGitRepo) {
           throw new Error(
             `ERR_REAL_GIT_REPO_REQUIRED: executeCasMerge requires valid Git repository at '${String(
@@ -2482,7 +2494,7 @@ export class CoreApiService {
           );
         }
         const gitBridge = hasRealGitRepo
-          ? this.createRealGitCasBridge(resolvedRepoPath!, input.git_dir)
+          ? this.createRealGitCasBridge(resolvedRepoPath, resolvedRepoPath)
           : undefined;
 
         const casRes = await this.store.executeAtomicCasMergeOrReconcile({

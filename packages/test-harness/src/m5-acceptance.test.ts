@@ -12,12 +12,13 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import tls from "node:tls";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -648,7 +649,7 @@ async function runFullWorkflowToApproval(
 }
 
 describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, Models & PostgreSQL", () => {
-  it("M5-Gate-1 (P0-2 Live Vertical Slice): Executes full 8-step HTTP + WNA + Git pre-receive + 3-Tier Verifier + 3D Review + 8-Field Approval + CAS Merge + AC-11a Lineage + AC-12a Metrics + M5 Evidence Bundle", async () => {
+  it("M5-Gate-1 (P0-2 Live Vertical Slice): Executes full 8-step HTTP + WNA + Git pre-receive + 3-Tier Verifier + 3D Review + 8-Field Approval + CAS Merge + AC-11a Lineage + AC-12a Metrics + M5 Evidence Bundle", async (t) => {
     const fx = await createM5LiveStackFixture();
     try {
       // M5-AC1 / M5-AC2 / M5-AC3: Step 1 & 2 over real CoreApiHttpServer + pre-receive main protection
@@ -857,11 +858,67 @@ describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, 
       const approval = (await approveResp.json()) as { approval_id: string; status: string };
       assert.equal(approval.status, "ACTIVE");
 
+      const alternateRepo = join(fx.rootDir, "alternate.git");
+      gitAt(fx.rootDir, ["clone", "--mirror", fx.bareRepoDir, alternateRepo]);
+      const mainRef = ["rev-parse", "refs/heads/main"];
+      const originalMain = gitAt(alternateRepo, mainRef);
+      assert.equal(originalMain, built.mergeCandidate.base_main_commit_hash);
+      assert.equal(gitAt(alternateRepo, ["rev-parse", built.mergeCandidate.merge_candidate_hash]),
+        built.mergeCandidate.merge_candidate_hash);
+      const alias = join(fx.rootDir, "alias.git");
+      symlinkSync(fx.bareRepoDir, alias, "dir");
+      const trace = join(fx.rootDir, "cas-git-trace.jsonl");
+      const priorTrace = process.env.GIT_TRACE2_EVENT;
+      const casInput = {
+        merge_candidate_id: built.mergeCandidate.merge_candidate_id,
+        approval_id: approval.approval_id,
+        require_real_git: true,
+      };
+      process.env.GIT_TRACE2_EVENT = trace;
+      try {
+        for (const target of [
+          { repo_path: alternateRepo },
+          { git_dir: alternateRepo },
+          { repo_path: alias },
+          { repo_path: `${fx.bareRepoDir}/../${basename(fx.bareRepoDir)}` },
+        ]) {
+          await assert.rejects(
+            fx.coreClient.executeCasMerge(fx.projectId, fx.authOp, task.task_id, { ...casInput, ...target }),
+            (error: unknown) => error instanceof HttpCoreApiError && error.statusCode === 403,
+            JSON.stringify(target)
+          ).catch(error => {
+            assert.equal(gitAt(alternateRepo, mainRef), originalMain, "denied request moved alternate main");
+            throw error;
+          });
+        }
+        const project = fx.store.withRlsTransaction(
+          { currentProjectId: fx.projectId, currentRole: "core_api_service" },
+          () => fx.store.getProjectById(fx.projectId)
+        );
+        assert.ok(project);
+        const missing = t.mock.method(fx.store, "getProjectById", () => ({ ...project, repo_bare_path: "" }));
+        try {
+          await assert.rejects(
+            fx.coreClient.executeCasMerge(fx.projectId, fx.authOp, task.task_id, {
+              ...casInput, repo_path: fx.bareRepoDir,
+            }),
+            (error: unknown) => error instanceof HttpCoreApiError && error.statusCode === 403
+          );
+        } finally {
+          missing.mock.restore();
+        }
+        assert.equal(existsSync(trace), false, "denials must precede any Git command");
+      } finally {
+        if (priorTrace === undefined) delete process.env.GIT_TRACE2_EVENT;
+        else process.env.GIT_TRACE2_EVENT = priorTrace;
+      }
+      assert.equal(gitAt(alternateRepo, mainRef), originalMain);
+      assert.equal(gitAt(fx.bareRepoDir, mainRef), originalMain);
+
       // Atomic CAS merge over HTTP -> real Git refs/heads/main updated
       const casMerge = await fx.coreClient.executeCasMerge(fx.projectId, fx.authOp, task.task_id, {
         merge_candidate_id: built.mergeCandidate.merge_candidate_id,
         approval_id: approval.approval_id,
-        repo_path: fx.bareRepoDir,
         require_real_git: true,
       });
       assert.equal(casMerge.status, "MERGED_BY_CAS");
