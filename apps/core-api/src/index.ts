@@ -1,3 +1,4 @@
+import { candidateRepository, rejectRepositoryHints } from "./write-repository.ts";
 import { encodePendingApprovalsPage, PendingApprovalsCursorCodec } from "./pending-approvals-read-projection.ts";
 import type { PendingApprovalBoundary } from "@software-factory/database";
 import { TimelineReadProjectionService } from "./timeline-read-projection.ts";
@@ -78,6 +79,7 @@ import {
   prepareCodeImport,
   codeImportPayloadSha256,
   codeImportGitEnvironment,
+  gitDirectoryAt,
 } from "@software-factory/task-contract";
 import {
   type CasMergeResult,
@@ -843,6 +845,7 @@ export class CoreApiService {
     auto_rebase_on_conflict?: boolean; require_real_git?: boolean;
     simulateCrashAfterGitUpdateRef?: boolean;
   } = {}) {
+    rejectRepositoryHints(input);
     // Claim and complete in one transaction: a crash rolls the claim back to QUEUED.
     // Git may already have advanced; the existing idempotent reconciler handles retry.
     return this.telemetry.withSpan("merge_queue.drain", () =>
@@ -957,6 +960,7 @@ export class CoreApiService {
     task_id: string; lease_id: string; lease_epoch: number; submission: CodeImportSubmission;
   }): Promise<CodeImportSubmissionRecord> {
     const actor = await this.authorize(auth, projectId, MUTATION_ROLES);
+    rejectRepositoryHints(input);
     const submission = validateCodeImportSubmission(input.submission);
     if (!Number.isSafeInteger(input.lease_epoch) || input.lease_epoch < 1) throw new CodeImportError("ERR_IMPORT_INVALID_LEASE", "Invalid lease epoch", 400);
     const payloadSha = codeImportPayloadSha256(submission);
@@ -981,8 +985,12 @@ export class CoreApiService {
       if (receipt) return { receipt: validateReceipt(receipt) };
       const task = await assertLease();
       const project = await this.store.getProjectById(projectId);
-      if (!project || !this.isRealGitRepoOnDisk(project.repo_bare_path)) throw new CodeImportError("ERR_IMPORT_REPOSITORY_UNAVAILABLE", "Project Git repository unavailable", 409);
-      return { task, repoPath: project.repo_bare_path };
+      const repoPath = project?.repo_bare_path?.trim() ? resolve(project.repo_bare_path) : undefined;
+      const gitDir = repoPath && gitDirectoryAt(repoPath);
+      if (!repoPath || !gitDir || !this.isRealGitRepoOnDisk(repoPath, gitDir)) {
+        throw new CodeImportError("ERR_IMPORT_REPOSITORY_UNAVAILABLE", "Project Git repository unavailable", 409);
+      }
+      return { task, repoPath, gitDir };
     });
     if (pre.receipt) return pre.receipt;
     const pinnedContract = structuredClone(pre.task!.task_contract_json) as unknown as TaskContractSpec;
@@ -994,13 +1002,13 @@ export class CoreApiService {
     let oldRef: string | null = null;
     let published = false;
     const git = (args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
-      cwd: pre.repoPath, env: codeImportGitEnvironment(), encoding: "utf8", timeout: 10_000,
+      cwd: pre.repoPath, env: { ...codeImportGitEnvironment(), GIT_DIR: pre.gitDir }, encoding: "utf8", timeout: 10_000,
       stdio: ["ignore", "pipe", "pipe"], maxBuffer: 2 * 1024 * 1024,
     }).trim();
     try {
       // Object transfer has no ref side effects. Lease authority is rechecked under
       // the canonical lock immediately before recording and publishing the isolated ref.
-      prepared.copyObjectsTo(pre.repoPath!);
+      prepared.copyObjects();
       return await this.telemetry.withSpan("code_import.submit", () => this.store.withRlsTransaction(context, () =>
         this.store.withTaskLeaseLock(projectId, input.task_id, input.lease_id, async () => {
           const receipt = await this.store.getCodeImportSubmission(input.lease_id);
@@ -1244,8 +1252,7 @@ export class CoreApiService {
       lease_epoch: number;
       staging_ref: string;
       agent_commit_hash: string;
-      repo_path: string;
-      git_dir?: string;
+      repo_path?: string;
       candidate_input?: GitTreeImportCandidateInput;
       snapshot_store?: ImmutableSourceSnapshotStore;
     }
@@ -1268,13 +1275,15 @@ export class CoreApiService {
     const verified = await this.authorize(auth, projectId, MUTATION_ROLES);
     const snapshotStore = input.snapshot_store ?? this.snapshotStore ?? undefined;
 
-    const { taskBaseMainCommitHash, verifiedImport, clockIso } = await this.store.withRlsTransaction(
+    const { taskBaseMainCommitHash, verifiedImport, clockIso, repoPath, gitDir } = await this.store.withRlsTransaction(
       {
         currentProjectId: projectId,
         currentPrincipalId: verified.principalId,
         currentRole: "core_api_service",
       },
       async () => {
+        const project = await this.store.getProjectById(projectId);
+        const target = candidateRepository(project?.repo_bare_path, input);
         const task = await this.store.getTaskById(input.task_id);
         if (!task) {
           throw new PostgresRlsError("23503", `Task ${input.task_id} not found in project`);
@@ -1292,8 +1301,8 @@ export class CoreApiService {
           const candidateInput =
             input.candidate_input ??
             inspectRealGitCommitForImport({
-              repoPath: input.repo_path,
-              gitDir: input.git_dir,
+              ...target,
+              gitEnvironment: codeImportGitEnvironment(),
               expectedBaseMainCommitHash: task.base_main_commit_hash,
               agentCommitHash: input.agent_commit_hash,
               contract: task.task_contract_json as unknown as TaskContractSpec,
@@ -1309,6 +1318,7 @@ export class CoreApiService {
         }
 
         return {
+          ...target,
           taskBaseMainCommitHash: task.base_main_commit_hash,
           verifiedImport: foundImport,
           clockIso: await this.store.clockTimestampIso(),
@@ -1316,16 +1326,13 @@ export class CoreApiService {
       }
     );
 
-    const gitEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(input.git_dir ? { GIT_DIR: input.git_dir } : {}),
-    };
+    const gitEnv = { ...codeImportGitEnvironment(), GIT_DIR: gitDir };
     const candidateRef = `refs/factory/candidates/${input.task_id}`;
     let previousCandidateRefSha: string | null = null;
     try {
       previousCandidateRefSha =
         execFileSync("git", ["rev-parse", "--verify", "--quiet", candidateRef], {
-          cwd: input.repo_path,
+          cwd: repoPath,
           env: gitEnv,
           encoding: "utf8",
           stdio: ["ignore", "pipe", "pipe"],
@@ -1336,8 +1343,7 @@ export class CoreApiService {
     }
 
     const buildResult = buildRealGitMergeCandidate({
-      repoPath: input.repo_path,
-      gitDir: input.git_dir,
+      repoPath,
       taskId: input.task_id,
       agentCommitHash: input.agent_commit_hash,
       candidateRef,
@@ -1408,14 +1414,14 @@ export class CoreApiService {
       try {
         if (previousCandidateRefSha) {
           execFileSync("git", ["update-ref", buildResult.candidateRef, previousCandidateRefSha], {
-            cwd: input.repo_path,
+            cwd: repoPath,
             env: gitEnv,
             stdio: ["ignore", "pipe", "pipe"],
             timeout: 10_000,
           });
         } else {
           execFileSync("git", ["update-ref", "-d", buildResult.candidateRef], {
-            cwd: input.repo_path,
+            cwd: repoPath,
             env: gitEnv,
             stdio: ["ignore", "pipe", "pipe"],
             timeout: 10_000,
@@ -1640,8 +1646,7 @@ export class CoreApiService {
       lease_epoch: number;
       staging_ref: string;
       agent_commit_hash: string;
-      repo_path: string;
-      git_dir?: string;
+      repo_path?: string;
       candidate_input?: GitTreeImportCandidateInput;
       snapshot_store?: ImmutableSourceSnapshotStore;
       verifier: Docker3TierVerifier;
@@ -1683,14 +1688,7 @@ export class CoreApiService {
       }
   > {
     const built = await this.buildMergeCandidateFromGit(projectId, auth, {
-      task_id: input.task_id,
-      lease_id: input.lease_id,
-      lease_epoch: input.lease_epoch,
-      staging_ref: input.staging_ref,
-      agent_commit_hash: input.agent_commit_hash,
-      repo_path: input.repo_path,
-      git_dir: input.git_dir,
-      candidate_input: input.candidate_input,
+      ...input,
       snapshot_store: input.snapshot_store ?? input.verifier.snapshotStore,
     });
 
@@ -1704,7 +1702,6 @@ export class CoreApiService {
       verifier: input.verifier,
       trusted_acceptance_dir: input.trusted_acceptance_dir,
       expected_trusted_policy_sha256: input.expected_trusted_policy_sha256,
-      repo_path: input.repo_path,
       base_baseline_dir: input.base_baseline_dir,
       deps_cache_dir: input.deps_cache_dir,
       docker_image: input.docker_image,
@@ -2020,7 +2017,6 @@ export class CoreApiService {
     input: {
       task_id: string;
       repo_path?: string;
-      git_dir?: string;
       import_id?: string;
       snapshot_store?: ImmutableSourceSnapshotStore;
     }
@@ -2043,7 +2039,7 @@ export class CoreApiService {
     const verified = await this.authorize(auth, projectId, MUTATION_ROLES);
     const snapshotStore = input.snapshot_store ?? this.snapshotStore ?? undefined;
 
-    const { task, verifiedImport, repoPath, clockIso } = await this.store.withRlsTransaction(
+    const { task, verifiedImport, repoPath, gitDir, clockIso } = await this.store.withRlsTransaction(
       {
         currentProjectId: projectId,
         currentPrincipalId: verified.principalId,
@@ -2051,6 +2047,7 @@ export class CoreApiService {
       },
       async () => {
         const p = await this.store.getProjectById(projectId);
+        const target = candidateRepository(p?.repo_bare_path, input);
         const t = await this.store.getTaskById(input.task_id);
         if (!p || !t) {
           throw new PostgresRlsError("23503", `Task ${input.task_id} not found in project`);
@@ -2071,25 +2068,21 @@ export class CoreApiService {
             `No VerifiedCodeImport found for task ${t.task_id} to rebuild merge candidate`
           );
         }
-        const resolvedRepo = input.repo_path ?? p.repo_bare_path;
-        if (!this.isRealGitRepoOnDisk(resolvedRepo, input.git_dir)) {
+        if (!this.isRealGitRepoOnDisk(target.repoPath, target.gitDir)) {
           throw new Error(
-            `ERR_REAL_GIT_REPO_REQUIRED: cannot rebuild real merge candidate without valid Git repository at '${resolvedRepo}'`
+            `ERR_REAL_GIT_REPO_REQUIRED: cannot rebuild real merge candidate without valid Git repository at '${target.repoPath}'`
           );
         }
         return {
           task: t,
           verifiedImport: imp,
-          repoPath: resolvedRepo,
+          ...target,
           clockIso: await this.store.clockTimestampIso(),
         };
       }
     );
 
-    const gitEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(input.git_dir ? { GIT_DIR: input.git_dir } : {}),
-    };
+    const gitEnv = { ...codeImportGitEnvironment(), GIT_DIR: gitDir };
     const candidateRef = `refs/factory/candidates/${task.task_id}`;
     let previousCandidateRefSha: string | null = null;
     try {
@@ -2107,7 +2100,6 @@ export class CoreApiService {
 
     const buildResult = buildRealGitMergeCandidate({
       repoPath,
-      gitDir: input.git_dir,
       taskId: task.task_id,
       agentCommitHash: verifiedImport.agent_commit_hash,
       candidateRef,

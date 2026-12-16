@@ -1,3 +1,4 @@
+import { assertNoGit, repositoryTestStore } from "./git-write-fixture.ts";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -12,7 +13,7 @@ import { type ControlPlaneStore, SoftwareFactoryControlPlaneStore, PostgresContr
 import { CodeImportError, prepareCodeImport, type CodeImportSubmission, type TaskContractSpec } from "@software-factory/task-contract";
 import { AgentGatewayService, AgentGatewayHttpServer, EphemeralGitPushTokenService } from "@software-factory/agent-gateway";
 import { WnaWorkerDaemon, LocalOutboxBuffer, LinuxCgroupV2SandboxBackend } from "@software-factory/wna";
-import { Docker3TierVerifier, ImmutableSourceSnapshotStore } from "@software-factory/verifier";
+import { buildRealGitMergeCandidate, Docker3TierVerifier, ImmutableSourceSnapshotStore } from "@software-factory/verifier";
 import { computeDirectorySha256, type TaskLeaseRecord } from "@software-factory/shared-types";
 import { WebApprovalConsoleController } from "../../../apps/web/src/index.ts";
 
@@ -449,4 +450,133 @@ describe("M6C-2 runtime adapter and extended controlled imports", () => {
       } finally { f.cleanup(); other.cleanup(); }
     } finally { await pool.close(); }
   });
+});
+
+it("U-0.5-b: build and build-and-verify reject a mirror before inspection, import or ref changes", async (t) => {
+  const f = await fixture(repositoryTestStore(t));
+  const server = new CoreApiHttpServer({ coreApi: f.core });
+  try {
+    const client = new HttpCoreApiClient((await server.start()).baseUrl);
+    const { task, lease } = await f.taskLease();
+    const staging = `refs/factory/Verify/${task.task_id}/${lease.lease_epoch}`;
+    writeFileSync(join(f.work, "src/calculator.mjs"), CHANGED);
+    git(f.work, ["commit", "-am", "change"]);
+    const agent = git(f.work, ["rev-parse", "HEAD"]);
+    git(f.work, ["push", f.repo, `HEAD:${staging}`]);
+    const other = join(f.root, "mirror.git");
+    git(f.root, ["clone", "--mirror", f.repo, other]);
+    const input = { lease_id: lease.lease_id, lease_epoch: lease.lease_epoch, staging_ref: staging, agent_commit_hash: agent };
+    const build = (fields: Record<string, unknown>) =>
+      client.buildCandidate(f.projectId, f.auth, task.task_id, { ...input, ...fields });
+    const project = await f.store.withRlsTransaction(scope(f.projectId), () => f.store.getProjectById(f.projectId));
+    const denied = (err: unknown) => err instanceof HttpCoreApiError && err.statusCode === 403;
+    await assertNoGit(f.root, async () => {
+      const invalid: Record<string, unknown>[] = [{ repo_path: other }, { git_dir: other }, { repo_path: f.repo, git_dir: other },
+        { git_dir: f.repo }, { repo_path: f.repo + "/." }, { repo_path: null }, { repo_path: "" }];
+      for (const fields of invalid) {
+        await assert.rejects(build(fields), denied);
+        await assert.rejects(f.core.buildAndVerifyMergeCandidateFromGit(f.projectId, f.auth, {
+          ...input, task_id: task.task_id, verifier: new Docker3TierVerifier({ snapshotStore: f.snapshots }),
+          trusted_acceptance_dir: f.trusted, tier1_command: { command: process.execPath, args: [] }, ...fields,
+        }), /registered project repository/);
+      }
+      const redirected = { repoPath: f.repo, gitDir: other, taskId: task.task_id, agentCommitHash: agent };
+      assert.throws(() => buildRealGitMergeCandidate(redirected), /separate Git directory/);
+      const missing = t.mock.method(f.store, "getProjectById", () => ({ ...project, repo_bare_path: "" }));
+      try { await assert.rejects(build({ repo_path: f.repo }), denied); }
+      finally { missing.mock.restore(); }
+    });
+    assert.deepEqual(await f.store.withRlsTransaction(scope(f.projectId),
+      () => f.store.getVerifiedImportsForTask(task.task_id)), []);
+    const built = await build({});
+    assert.ok(built.ok);
+    const candidateRef = `refs/factory/candidates/${task.task_id}`;
+    assert.equal(git(f.repo, ["rev-parse", candidateRef]), built.mergeCandidate.merge_candidate_hash);
+    assert.equal(git(other, ["for-each-ref", candidateRef]), "");
+  } finally { await server.stop(); f.cleanup(); }
+});
+
+it("U-0.5-b: import, queue drain and post-conflict rebuild reject caller destinations before Git", async (t) => {
+  const store = repositoryTestStore(t);
+  const f = await fixture(store);
+  const server = new CoreApiHttpServer({ coreApi: f.core });
+  try {
+    const { baseUrl } = await server.start();
+    const client = new HttpCoreApiClient(baseUrl);
+    const { task, lease } = await f.taskLease();
+    const other = join(f.root, "other.git");
+    git(f.root, ["clone", "--mirror", f.repo, other]);
+    const submission = submissionFromIndex(f, "artifact");
+    const input = { task_id: task.task_id, lease_id: lease.lease_id, lease_epoch: lease.lease_epoch, submission };
+    const prepared = prepareCodeImport({ repoPath: f.repo, taskId: task.task_id, leaseEpoch: lease.lease_epoch,
+      baseCommitHash: f.base, contract: f.contract, submission });
+    const denied = (err: unknown) => err instanceof HttpCoreApiError && err.statusCode === 403;
+    try {
+      await assertNoGit(f.root, async () => {
+        assert.throws(() => Reflect.apply(prepared.copyObjects, prepared, [other]), CodeImportError);
+        for (const fields of [{ repo_path: other }, { git_dir: other }]) {
+          await assert.rejects(client.submitCodeImport(f.projectId, f.auth, { ...input, ...fields }), /does not accept/);
+          await assert.rejects(f.core.submitCodeImport(f.projectId, f.auth, { ...input, ...fields }), /does not accept/);
+          const post = (route: string, body: object) => fetch(`${baseUrl}/api/v1/projects/${f.projectId}/${route}`, {
+            method: "POST", headers: { [CORE_API_AUTH_HEADER]: encodeCoreApiAuthHeader(f.auth) },
+            body: JSON.stringify(body),
+          });
+          assert.equal((await post(`tasks/${task.task_id}/imports`, { ...input, ...fields })).status, 403);
+          assert.equal((await post("merge-queue/drain", fields)).status, 403);
+          await assert.rejects(f.core.drainMergeQueue(f.projectId, f.auth, { ...fields, require_real_git: true }), /does not accept/);
+        }
+      });
+    } finally { prepared.dispose(); }
+    const outbox = new LocalOutboxBuffer({
+      projectId: f.projectId, taskId: task.task_id, attemptNo: lease.attempt_no,
+      leaseId: lease.lease_id, leaseEpoch: lease.lease_epoch, workerId: lease.worker_id,
+      sandboxBackend: new LinuxCgroupV2SandboxBackend(), outboxDir: join(f.root, "outbox"),
+    });
+    outbox.enqueueEvent("task.accepted", {});
+    outbox.enqueueEvent("task.started", {});
+    await outbox.sendOrReplay(f.gateway);
+    const receipt = await client.submitCodeImport(f.projectId, f.auth, input);
+    outbox.enqueueEvent("task.completed", { agent_commit_hash: receipt.agent_commit_hash,
+      verified_tree_hash: receipt.verified_tree_hash, staging_ref: receipt.staging_ref });
+    await outbox.sendOrReplay(f.gateway);
+    assert.equal((await f.core.getTask(f.projectId, f.auth, task.task_id))?.status, "BuildingMergeCandidate");
+    const rebuild = (fields: Record<string, unknown>) =>
+      client.rebuildCandidate(f.projectId, f.auth, task.task_id, { import_id: receipt.import_id, ...fields });
+    const project = await store.withRlsTransaction(scope(f.projectId), () => store.getProjectById(f.projectId));
+    await assertNoGit(f.root, async () => {
+      for (const fields of [{ repo_path: other }, { git_dir: other }, { repo_path: f.repo, git_dir: other },
+        { repo_path: f.repo + "/." }, { repo_path: "" }]) {
+        await assert.rejects(rebuild(fields), denied);
+      }
+      const missing = t.mock.method(store, "getProjectById", () => ({ ...project, repo_bare_path: " " }));
+      try { await assert.rejects(rebuild({ repo_path: f.repo }), denied); }
+      finally { missing.mock.restore(); }
+    });
+    const rebuilt = await rebuild({});
+    assert.ok(rebuilt.ok);
+    const candidateRef = `refs/factory/candidates/${task.task_id}`;
+    assert.equal(git(f.repo, ["rev-parse", candidateRef]), rebuilt.mergeCandidate.merge_candidate_hash);
+    assert.equal(git(other, ["for-each-ref", "refs/factory"]), "");
+  } finally { await server.stop(); f.cleanup(); }
+});
+
+it("U-0.5-b: pre-receive denies a different repository before Git inspection", async (t) => {
+  const f = await fixture(repositoryTestStore(t));
+  const tokenService = new EphemeralGitPushTokenService();
+  const gateway = new AgentGatewayHttpServer({ store: f.store, tokenService });
+  try {
+    const { url } = await gateway.start();
+    const { task, lease } = await f.taskLease();
+    const token = tokenService.issueLeasePushToken({ projectId: f.projectId, taskId: task.task_id,
+      leaseId: lease.lease_id, leaseEpoch: lease.lease_epoch, workerId: lease.worker_id });
+    await assertNoGit(f.root, async () => {
+      const result = await fetch(url, {
+        method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ repo_path: f.work, old_sha: "0".repeat(40), new_sha: f.base,
+          ref_name: `refs/factory/Verify/${task.task_id}/${lease.lease_epoch}` }),
+      });
+      assert.equal(result.status, 403);
+      assert.equal((await result.json() as { error_code: string }).error_code, "ERR_GATEKEEPER_TAMPERED_IMPORT");
+    });
+  } finally { await gateway.close(); f.cleanup(); }
 });

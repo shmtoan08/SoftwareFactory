@@ -1,3 +1,4 @@
+import { rejectRepositoryHints } from "./write-repository.ts";
 import { ReadProjectionError } from "./project-read-projection.ts";
 import type { AssignExecutionTargetInput } from "./execution-target-broker.ts";
 import type { ApproveReconciliationInput, ExecuteReconciliationInput } from "./deployment-reconciliation.ts";
@@ -581,6 +582,7 @@ export class CoreApiHttpServer {
           this.sendJson(res, 200, { entries: await this.coreApi.listMergeQueue(projectId, auth) }); return;
         }
         if (method === "POST" && queueRoute[2]) {
+          rejectRepositoryHints(await this.readJsonBody(req));
           this.sendJson(res, 200, { entry: await this.coreApi.drainMergeQueue(projectId, auth, { require_real_git: true }) }); return;
         }
         if (method === "POST") {
@@ -596,6 +598,7 @@ export class CoreApiHttpServer {
         const body = await this.readJsonBody<{ lease_id: string; lease_epoch: number; submission: unknown }>(req);
         if (typeof body?.lease_id !== "string" || !/^[0-9a-f-]{36}$/i.test(body.lease_id) || !Number.isSafeInteger(body.lease_epoch) || body.lease_epoch < 1)
           throw new BadRequestHttpError("lease_id and a positive integer lease_epoch required");
+        rejectRepositoryHints(body);
         const receipt = await this.coreApi.submitCodeImport(decodeURIComponent(importsRoute[1]), auth, {
           task_id: decodeURIComponent(importsRoute[2]), lease_id: body.lease_id, lease_epoch: body.lease_epoch,
           submission: validateCodeImportSubmission(body.submission),
@@ -1354,19 +1357,17 @@ export class CoreApiHttpServer {
           lease_epoch: number;
           staging_ref: string;
           agent_commit_hash: string;
-          repo_path: string;
-          git_dir?: string;
+          repo_path?: string;
           candidate_input?: GitTreeImportCandidateInput;
         }>(req);
         if (
           !body.lease_id ||
           typeof body.lease_epoch !== "number" ||
           !body.staging_ref ||
-          !body.agent_commit_hash ||
-          !body.repo_path
+          !body.agent_commit_hash
         ) {
           throw new BadRequestHttpError(
-            "lease_id, lease_epoch, staging_ref, agent_commit_hash, and repo_path are required"
+            "lease_id, lease_epoch, staging_ref, and agent_commit_hash are required"
           );
         }
         const built = await this.coreApi.buildMergeCandidateFromGit(projectId, auth, {
@@ -1381,7 +1382,6 @@ export class CoreApiHttpServer {
       if (method === "POST" && action === "rebuild-candidate") {
         const body = await this.readJsonBody<{
           repo_path?: string;
-          git_dir?: string;
           import_id?: string;
         }>(req);
         const rebuilt = await this.coreApi.rebuildMergeCandidateAfterCasConflict(projectId, auth, {
@@ -1678,6 +1678,7 @@ export class HttpCoreApiClient {
 
   public async submitCodeImport(projectId: string, auth: CoreApiAuthContext,
     input: Parameters<CoreApiService["submitCodeImport"]>[2]) {
+    rejectRepositoryHints(input);
     return (await this.requestJson<Awaited<ReturnType<CoreApiService["submitCodeImport"]>>>("POST",
       `/api/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(input.task_id)}/imports`, auth,
       { lease_id: input.lease_id, lease_epoch: input.lease_epoch, submission: input.submission })).data;
@@ -1803,8 +1804,7 @@ export class HttpCoreApiClient {
       lease_epoch: number;
       staging_ref: string;
       agent_commit_hash: string;
-      repo_path: string;
-      git_dir?: string;
+      repo_path?: string;
     }
   ): Promise<
     | {
@@ -1853,7 +1853,6 @@ export class HttpCoreApiClient {
     taskId: string,
     input: {
       repo_path?: string;
-      git_dir?: string;
       import_id?: string;
     } = {}
   ): Promise<

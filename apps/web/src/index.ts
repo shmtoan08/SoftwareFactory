@@ -1612,7 +1612,6 @@ export class WebApprovalConsoleController {
             .join(", ")}</p><table><thead><tr><th>AC ID</th><th>Req ID</th><th>Test File</th><th>Components</th><th>Expected Deliverables</th></tr></thead><tbody>${acceptanceRows}</tbody></table></div>`
         : "<p>Project has not been bootstrapped yet.</p>",
       `<form method="POST" action="${baseActionUrl}/bootstrap">`,
-      '<label>Repo Path <input type="text" name="repo_path" placeholder="optional"></label>',
       '<label>Trusted Acceptance Dir <input type="text" name="trusted_acceptance_dir" placeholder="optional"></label>',
       '<label>Extra Protected Paths (comma-separated) <input type="text" name="extra_protected_paths" placeholder="optional"></label>',
       '<button type="submit">Run Stage 5 Bootstrap</button>',
@@ -3432,6 +3431,7 @@ export class WebApprovalConsoleHttpServer {
         const pipelineSessionId = decodeURIComponent(webBootstrapMatch[2]);
         const { data, isFormUrlEncoded } = await this.readRequestPayload<{
           repo_path?: unknown;
+          git_dir?: unknown;
           trusted_acceptance_dir?: unknown;
           extra_protected_paths?: unknown;
           scaffold_files?: unknown;
@@ -3446,11 +3446,14 @@ export class WebApprovalConsoleHttpServer {
           errorView: "m6b",
         };
 
+        if (data.git_dir !== undefined || (data.repo_path !== undefined && typeof data.repo_path !== "string")) {
+          throw new WebBadRequestError("Invalid bootstrap repository fields");
+        }
         const outcome = await this.controller.bootstrapPipelineProject({
           auth,
           projectId,
           pipelineSessionId,
-          repoPath: optionalStringField(data.repo_path, "repo_path"),
+          repoPath: data.repo_path,
           trustedAcceptanceDir: optionalStringField(
             data.trusted_acceptance_dir,
             "trusted_acceptance_dir"

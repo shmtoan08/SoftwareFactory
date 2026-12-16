@@ -1,3 +1,4 @@
+import { assertNoGit, repositoryTestStore } from "./git-write-fixture.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -6322,3 +6323,60 @@ describe("M6B Acceptance Gates (Stages 5–9, Multi-Target Execution Profiles, P
   });
 });
 
+it("U-0.5-b: Stage 5 rejects foreign destinations over API and Web before init or publication", async (t) => {
+  const mock = await startMockModelProviderServers();
+  const root = mkdtempSync(join(tmpdir(), "sf-stage5-target-"));
+  const registered = join(root, "registered.git");
+  const other = join(root, "other.git");
+  const store = repositoryTestStore(t);
+  const coreApi = new CoreApiService(store, { env: {}, defaultModelConfig: {
+    provider: "anthropic", model: "claude-sonnet-4-20250514", apiKey: "test-anthropic-key-local",
+    baseUrl: mock.anthropicBaseUrl,
+  } });
+  const server = new CoreApiHttpServer({ coreApi });
+  const web = new WebApprovalConsoleHttpServer({ coreApi });
+  try {
+    const client = new HttpCoreApiClient((await server.start()).baseUrl);
+    const webUrl = (await web.start()).baseUrl;
+    const project = await store.withRlsTransaction({ currentRole: "system_admin_role" }, async () => {
+      const p = await store.createProject({ slug: `bootstrap-${randomUUID()}`, name: "Stage 5", repo_bare_path: registered,
+        initial_main_commit_hash: "1".repeat(40), initial_main_tree_hash: "2".repeat(40) });
+      await store.addProjectMembership({ project_id: p.project_id, principal_id: "dev", member_role: "DEVELOPER" });
+      await store.addProjectMembership({ project_id: p.project_id, principal_id: "human", member_role: "PROJECT_APPROVER" });
+      return p;
+    });
+    const projectId = project.project_id;
+    const authDev = coreApi.issueAuthContext({ projectId, principalId: "dev", roles: ["DEVELOPER"] });
+    const authApprover = coreApi.issueAuthContext({ projectId, principalId: "human", roles: ["PROJECT_APPROVER"] });
+    const { sessionId } = await advanceToFrozenBaseline({ client, projectId, authDev, authApprover });
+    const bootstrap = (fields: Record<string, unknown>) =>
+      client.bootstrapPipelineProject(projectId, authDev, sessionId, fields);
+    const denied = (err: unknown) => err instanceof HttpCoreApiError && err.statusCode === 422 &&
+      String(err.body.reason).includes("registered project repository");
+    await assertNoGit(root, async () => {
+      for (const fields of [{ repo_path: other }, { git_dir: other }, { repo_path: registered, git_dir: other },
+        { repo_path: "" }, { repo_path: null }, { repo_path: registered + "/." }]) {
+        await assert.rejects(bootstrap(fields), denied);
+      }
+      for (const fields of [{ repo_path: other }, { repo_path: " " + registered }, { git_dir: other }]) {
+        const response = await fetch(`${webUrl}/projects/${projectId}/pipeline-sessions/${sessionId}/bootstrap`, {
+          method: "POST", headers: { [CORE_API_AUTH_HEADER]: encodeCoreApiAuthHeader(authDev) },
+          body: new URLSearchParams(Object.entries(fields)),
+        });
+        assert.equal(response.status, "git_dir" in fields ? 400 : 422);
+      }
+      const missing = t.mock.method(store, "getProjectById", () => ({ ...project, repo_bare_path: "  " }));
+      try { await assert.rejects(bootstrap({ repo_path: registered }), denied); }
+      finally { missing.mock.restore(); }
+    });
+    assert.equal(existsSync(other), false);
+    assert.equal(existsSync(registered), false);
+    const { bootstrap: record } = await client.bootstrapPipelineProject(projectId, authDev, sessionId);
+    assert.equal(record.repo_path, registered);
+    assert.equal(gitAt(registered, ["rev-parse", "refs/heads/main"]), record.base_main_commit_hash);
+  } finally {
+    await Promise.allSettled([server.stop(), web.stop(), mock.close()]);
+    restoreWritableRecursive(root);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

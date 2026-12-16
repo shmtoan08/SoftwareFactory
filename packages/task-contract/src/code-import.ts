@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { gitDirectoryAt } from "./git-repository.ts";
 import { canonicalizeJson, sha256Hex } from "@software-factory/shared-types";
 import { inspectRealGitCommitForImport, isSafeRelativePosixPath, validateGitTreeImport,
   type GitTreeImportCandidateInput, type TaskContractSpec } from "./index.ts";
@@ -102,7 +103,7 @@ export interface PreparedCodeImport {
   readonly candidate: GitTreeImportCandidateInput;
   readonly payloadSha256: string;
   readonly sourceType: CodeImportSubmission["kind"];
-  copyObjectsTo(repoPath: string): void;
+  copyObjects(): void;
   dispose(): void;
 }
 
@@ -114,12 +115,13 @@ export function prepareCodeImport(input: {
   const submission = validateCodeImportSubmission(input.submission);
   if (!/^[0-9a-f]{40}$/.test(input.baseCommitHash)) throw new CodeImportError("ERR_IMPORT_INVALID_BASE", "Invalid task base commit");
   const payloadSha256 = codeImportPayloadSha256(submission);
+  const source = resolve(input.repoPath);
   const root = mkdtempSync(join(tmpdir(), "sf-code-import-"));
   const env = { ...codeImportGitEnvironment(), GIT_INDEX_FILE: join(root, "candidate.index") };
   try {
     runGit(root, ["init", "--bare", "--object-format=sha1", "repository.git"], env);
     const repo = join(root, "repository.git");
-    runGit(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", input.repoPath, input.baseCommitHash], env);
+    runGit(repo, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", source, input.baseCommitHash], env);
     let commit: string;
     if (submission.kind === "bundle") {
       const bundlePath = join(root, "submission.bundle");
@@ -158,9 +160,12 @@ export function prepareCodeImport(input: {
     const validation = validateGitTreeImport(candidate);
     if (!validation.valid) throw new CodeImportError(validation.error_code, validation.message);
     return { quarantinePath: repo, candidate, payloadSha256, sourceType: submission.kind,
-      copyObjectsTo(repoPath) {
+      copyObjects() {
+        // Only publish back to the repository that supplied the base commit.
+        if (arguments.length) throw new CodeImportError("ERR_IMPORT_INVALID_SUBMISSION", "Unexpected destination", 400);
         runGit(repo, ["update-ref", "refs/heads/validated-import", commit], env);
-        runGit(repoPath, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-gc", repo, "refs/heads/validated-import"], codeImportGitEnvironment());
+        runGit(source, ["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-gc", repo, "refs/heads/validated-import"],
+          { ...codeImportGitEnvironment(), GIT_DIR: gitDirectoryAt(source) });
       },
       dispose() { rmSync(root, { recursive: true, force: true }); },
     };

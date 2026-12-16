@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { codeImportGitEnvironment, gitDirectoryAt } from "@software-factory/task-contract";
 import type { SnapshotRetentionClass } from "@software-factory/shared-types";
 
 export const DEFAULT_EPHEMERAL_SNAPSHOT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
@@ -25,7 +26,6 @@ export interface BuildMergeCandidateInput {
   readonly expectedBaseMainCommitHash?: string;
   readonly mainRef?: string;
   readonly candidateRef?: string;
-  readonly gitDir?: string;
   readonly snapshotStore?: ImmutableSourceSnapshotStore;
   readonly createdAt?: Date;
 }
@@ -100,9 +100,9 @@ export function sha256File(filePath: string): { sha256: string; sizeBytes: numbe
   return { sha256, sizeBytes: bytes.byteLength };
 }
 
-function buildGitEnv(gitDir?: string): NodeJS.ProcessEnv {
+function buildGitEnv(gitDir?: string, env = process.env): NodeJS.ProcessEnv {
   return {
-    ...process.env,
+    ...env,
     ...(gitDir ? { GIT_DIR: gitDir } : {}),
     GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME ?? "Software Factory Control Plane",
     GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL ?? "control-plane@software-factory.local",
@@ -505,7 +505,11 @@ export function buildRealGitMergeCandidate(
   input: BuildMergeCandidateInput
 ): BuildMergeCandidateResult {
   const mainRef = input.mainRef ?? "refs/heads/main";
-  const gitEnv = buildGitEnv(input.gitDir);
+  if ("gitDir" in input && input.gitDir !== undefined) {
+    throw new Error("Candidate builds do not accept a separate Git directory");
+  }
+  const gitDir = gitDirectoryAt(resolve(input.repoPath));
+  const gitEnv = buildGitEnv(gitDir, codeImportGitEnvironment());
   const git = (args: string[], stdinText?: string): string =>
     execFileSync("git", args, {
       cwd: input.repoPath,
@@ -607,7 +611,7 @@ export function buildRealGitMergeCandidate(
     const existedBefore = existsSync(expectedPath) && existsSync(`${expectedPath}.meta.json`);
     snapshotInfo = input.snapshotStore.exportFromGitCommit({
       repoPath: input.repoPath,
-      gitDir: input.gitDir,
+      gitDir,
       mergeCandidateHash,
       verifiedTreeHash,
       createdAt: input.createdAt,

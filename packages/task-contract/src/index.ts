@@ -777,3 +777,4 @@ export function doTaskAllowedFilesIntersect(
 }
 
 export * from "./code-import.ts";
+export * from "./git-repository.ts";

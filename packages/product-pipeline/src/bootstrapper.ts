@@ -33,6 +33,9 @@ import {
 } from "@software-factory/shared-types";
 import {
   DEFAULT_SYSTEM_FORBIDDEN_PATHS,
+  codeImportGitEnvironment,
+  gitDirectoryAt,
+  registeredWritePath,
   isSafeRelativePosixPath,
   matchesAnyGlob,
 } from "@software-factory/task-contract";
@@ -61,8 +64,12 @@ export interface Stage5BootstrapOutcome {
 
 
 function runGit(cwd: string, args: readonly string[]): string {
+  const env = codeImportGitEnvironment();
+  // init and clone create their own repositories. Pin every subsequent operation.
+  if (args[0] !== "init" && args[0] !== "clone") env.GIT_DIR = gitDirectoryAt(cwd);
   return execFileSync("git", args, {
     cwd,
+    env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
@@ -529,11 +536,10 @@ export async function runStage5ProjectBootstrap(
   const designIndex = extractStage3DesignIndex(pre.stage3.content_json);
   const protectedPaths = normalizeExtraProtectedPaths(input.extra_protected_paths);
 
-  const rawRepoPath = input.repo_path?.trim() || pre.project.repo_bare_path;
-  if (!rawRepoPath) {
-    throw new PostgresRlsError("23514", "repo_path is required for Stage 5 bootstrap");
+  const repoPath = registeredWritePath(pre.project.repo_bare_path, input);
+  if (!repoPath) {
+    throw new PostgresRlsError("23514", "Stage 5 bootstrap requires the registered project repository");
   }
-  const repoPath = resolve(rawRepoPath);
   const trustedAcceptanceDir = resolve(
     input.trusted_acceptance_dir?.trim() ||
       join(dirname(repoPath), `.sf-trusted-acceptance-${pre.baseline.baseline_id}`)
