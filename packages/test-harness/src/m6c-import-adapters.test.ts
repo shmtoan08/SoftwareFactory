@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, readdirSync, lstatSync, copyFileSync, existsSync } from "node:fs";
-import { join, resolve, dirname } from "node:path";
+import { symlinkSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, readdirSync, lstatSync, copyFileSync, existsSync } from "node:fs";
+import { delimiter, join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { CodexCliAdapter, loadAgentRuntimeAdapterFromEnv, type AgentTaskContext } from "@software-factory/adapter-sdk";
 import { CoreApiService, CoreApiHttpServer, HttpCoreApiClient, HttpCoreApiError, CORE_API_AUTH_HEADER, encodeCoreApiAuthHeader } from "@software-factory/core-api";
@@ -333,6 +333,7 @@ describe("M6C-2 runtime adapter and extended controlled imports", () => {
       copyFileSync(resolve("scripts/git-hooks/pre-receive"), join(f.repo, "hooks/pre-receive")); chmodSync(join(f.repo, "hooks/pre-receive"), 0o755);
       const { task, lease } = await f.taskLease(); const executable = writeCodexEmulator(f.root);
       const daemon = new WnaWorkerDaemon({ testOnlyEmulator: true, gateway: f.gateway, worktreeBaseDir: join(f.root, "worktrees"), outboxDir: join(f.root, "outbox"),
+        projectRepoBarePaths: new Map([[f.projectId, f.repo]]),
         env: { SF_AGENT_RUNTIME: "codex-cli", SF_AGENT_MODEL: "test-codex", SF_AGENT_BINARY: executable, SF_CODEX_API_KEY: "scoped-provider-test-credential" } });
       const result = await daemon.executeLease({ task, lease, repoBarePath: f.repo, preReceiveUrl: endpoint.url,
         gitPushToken: tokenService.issueLeasePushToken({ projectId: f.projectId, taskId: task.task_id, leaseId: lease.lease_id,
@@ -348,6 +349,7 @@ describe("M6C-2 runtime adapter and extended controlled imports", () => {
       try {
         const pending = await blocked.taskLease();
         const production = new WnaWorkerDaemon({ gateway: blocked.gateway, worktreeBaseDir: join(blocked.root, "worker"), outboxDir: join(blocked.root, "outbox"),
+          projectRepoBarePaths: new Map([[blocked.projectId, blocked.repo]]),
           runtimeAdapter: new CodexCliAdapter({ writerModel: "test", binaryPath: executable, apiKey: "scoped-provider-test-credential", testOnlyEmulator: true }) });
         const denied = await production.executeLease({ task: pending.task, lease: pending.lease, repoBarePath: blocked.repo,
           gitPushToken: "unused-token", requireKernelCgroup: false, requireNamespaceIsolation: false, isolateNamespaces: false, dropPrivileges: false });
@@ -579,4 +581,118 @@ it("U-0.5-b: pre-receive denies a different repository before Git inspection", a
       assert.equal((await result.json() as { error_code: string }).error_code, "ERR_GATEKEEPER_TAMPERED_IMPORT");
     });
   } finally { await gateway.close(); f.cleanup(); }
+});
+
+// Observe Git even when the daemon supplies a clean environment. In denial tests
+// block every invocation. In the lifecycle test force the remove/prune fallback.
+async function traceWorkerGit<T>(root: string, mode: "deny" | "fail-remove", run: () => Promise<T>) {
+  const bin = mkdtempSync(join(root, "wna-git-"));
+  const log = join(bin, "git.calls");
+  writeFileSync(log, "");
+  writeFileSync(join(bin, "git"), `#!/bin/sh
+printf '%s\\t%s\\n' "$PWD" "$*" >> "$0.calls"
+${mode === "deny" ? "exit 97" : '[ "$1 $2" != "worktree remove" ] || exit 98'}
+case "$1" in worktree|push) [ -n "$GIT_DIR" ] || exit 99 ;; esac
+PATH=\${PATH#*:} exec git "$@"
+`, { mode: 0o700 });
+  const previous = process.env.PATH;
+  const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean);
+  process.env.PATH = bin + delimiter + previous;
+  try {
+    const result = await run();
+    return { result, calls: calls() };
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    if (mode === "deny") {
+      const attempts = calls();
+      assert.equal(attempts.length, 0, `unexpected Git calls: ${attempts.join(", ")}`);
+    }
+  }
+}
+
+it("U-0.5-c: WNA rejects another repository, aliases and missing host mappings before any Git", async (t) => {
+  const f = await fixture(repositoryTestStore(t));
+  try {
+    const other = join(f.root, "other.git");
+    git(f.root, ["clone", "--mirror", f.repo, other]);
+    const alias = join(f.root, "alias.git");
+    symlinkSync(f.repo, alias);
+    const { task, lease } = await f.taskLease();
+    const otherId = randomUUID();
+    const worktreeBaseDir = join(f.root, "worker");
+    const outboxDir = join(f.root, "outbox");
+    const host = (projectRepoBarePaths: ReadonlyMap<string, string>) =>
+      new WnaWorkerDaemon({ gateway: f.gateway, worktreeBaseDir, outboxDir, projectRepoBarePaths });
+    const daemon = host(new Map([[f.projectId, f.repo], [otherId, other]]));
+    const input = { task, lease, gitPushToken: "unused" };
+    const denied = /ERR_WNA_REPOSITORY/;
+    await traceWorkerGit(f.root, "deny", async () => {
+      for (const repoBarePath of [other, alias, f.repo + "/../target.git", f.repo + "/.", f.repo + "/", " " + f.repo, ""]) {
+        await assert.rejects(daemon.executeLease({ ...input, repoBarePath }), denied);
+      }
+      await assert.rejects(daemon.executeLease({ ...input, task: { ...task, project_id: otherId } }), denied);
+      await assert.rejects(daemon.executeLease({ ...input, lease: { ...lease, project_id: otherId } }), denied);
+      const missing = host(new Map([[otherId, other]]));
+      await assert.rejects(missing.executeLease(input), denied);
+      const forged = { ...input, repoBarePath: other, projectRepoBarePaths: new Map([[f.projectId, other]]),
+        task: { ...task, repo_bare_path: other, task_contract_json: { ...task.task_contract_json, repoBarePath: other } } };
+      await assert.rejects(missing.executeLease(forged), denied);
+      for (const invalid of ["", "   ", "relative.git"]) {
+        await assert.rejects(host(new Map([[f.projectId, invalid]])).executeLease({ ...input, repoBarePath: invalid }), denied);
+      }
+    });
+    assert.equal(existsSync(worktreeBaseDir), false);
+    assert.equal(existsSync(outboxDir), false);
+    assert.equal(git(other, ["for-each-ref", "refs/factory"]), "");
+    assert.equal(existsSync(join(other, "worktrees")), false);
+  } finally { f.cleanup(); }
+});
+
+it("U-0.5-c: WNA uses its startup registration through push and cleanup without a task path", async (t) => {
+  const f = await fixture(repositoryTestStore(t));
+  const tokenService = new EphemeralGitPushTokenService();
+  const http = new AgentGatewayHttpServer({ store: f.store, tokenService });
+  try {
+    const endpoint = await http.start();
+    const other = join(f.root, "other.git");
+    git(f.root, ["clone", "--mirror", f.repo, other]);
+    const hook = join(f.repo, "hooks/pre-receive");
+    copyFileSync(resolve("scripts/git-hooks/pre-receive"), hook);
+    chmodSync(hook, 0o755);
+    const project = await f.store.withRlsTransaction(scope(f.projectId), () => f.store.getProjectById(f.projectId));
+    assert.ok(project);
+    const registrations = new Map([[project.project_id, project.repo_bare_path]]);
+    const worktreeBaseDir = join(f.root, "worker");
+    const daemon = new WnaWorkerDaemon({
+      projectRepoBarePaths: registrations, gateway: f.gateway, worktreeBaseDir, outboxDir: join(f.root, "outbox"),
+      testOnlyEmulator: true, env: { SF_AGENT_RUNTIME: "codex-cli", SF_AGENT_MODEL: "test-codex",
+        SF_AGENT_BINARY: writeCodexEmulator(f.root), SF_CODEX_API_KEY: "scoped-provider-test-credential" },
+    });
+    registrations.set(f.projectId, other);
+    const { task, lease } = await f.taskLease();
+    const worktree = join(worktreeBaseDir, task.task_id, `epoch-${lease.lease_epoch}`);
+    mkdirSync(worktree, { recursive: true });
+    const { result, calls } = await traceWorkerGit(f.root, "fail-remove", () => daemon.executeLease({
+      task: { ...task, task_contract_json: { ...task.task_contract_json, repo_bare_path: other } },
+      lease, preReceiveUrl: endpoint.url,
+      gitPushToken: tokenService.issueLeasePushToken({ projectId: f.projectId, taskId: task.task_id,
+        leaseId: lease.lease_id, leaseEpoch: lease.lease_epoch, workerId: lease.worker_id }),
+      requireKernelCgroup: false, requireNamespaceIsolation: false, isolateNamespaces: false, dropPrivileges: false,
+    }));
+    assert.equal(result.outcome, "COMPLETED", result.error);
+    assert.ok(result.pushedCommitHash);
+    assert.deepEqual(calls.filter(line => /\t(worktree|push) /.test(line)), [
+      `${f.repo}\tworktree prune`,
+      `${f.repo}\tworktree add --detach ${worktree} ${f.base}`,
+      `${worktree}\tpush ${f.repo} ${result.pushedCommitHash}:${result.stagingRef}`,
+      `${f.repo}\tworktree remove --force ${worktree}`,
+      `${f.repo}\tworktree prune`,
+    ]);
+    assert.equal(git(f.repo, ["rev-parse", result.stagingRef]), result.pushedCommitHash);
+    assert.equal(git(other, ["for-each-ref", "refs/factory"]), "");
+    assert.equal(existsSync(worktree), false);
+    assert.equal(git(f.repo, ["worktree", "list", "--porcelain"]).includes(worktree), false);
+    assert.equal((await f.core.getTask(f.projectId, f.auth, task.task_id))?.status, "BuildingMergeCandidate");
+  } finally { await http.close(); f.cleanup(); }
 });

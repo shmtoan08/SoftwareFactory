@@ -549,6 +549,7 @@ function runWorkerDaemonOverHttp(options: {
     bearerToken: workerToken,
   });
   const daemon = new WnaWorkerDaemon({
+    projectRepoBarePaths: new Map([[fx.projectId, fx.bareRepoDir]]),
     gateway: gatewayClient,
     worktreeBaseDir: fx.worktreeBaseDir,
     outboxDir: fx.outboxDir,
@@ -1668,6 +1669,7 @@ describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, 
         bearerToken: workerToken,
       });
       const daemon = new WnaWorkerDaemon({
+        projectRepoBarePaths: new Map([[fx.projectId, fx.bareRepoDir]]),
         gateway: gwClient,
         worktreeBaseDir: fx.worktreeBaseDir,
         outboxDir: fx.outboxDir,
@@ -1957,6 +1959,7 @@ describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, 
         workerId: `pg-worker-${suffix}`,
       });
       const daemon = new WnaWorkerDaemon({
+        projectRepoBarePaths: new Map([[projectAId, gitA.bareRepoDir]]),
         gateway: new HttpAgentGatewayClient({
           baseUrl: gwInfo.baseUrl,
           bearerToken: workerToken1,
@@ -2125,6 +2128,7 @@ describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, 
         workerId: `pg-worker-orphan-${suffix}`,
       });
       const daemon2 = new WnaWorkerDaemon({
+        projectRepoBarePaths: new Map([[projectAId, gitA.bareRepoDir]]),
         gateway: new HttpAgentGatewayClient({
           baseUrl: gwInfo.baseUrl,
           bearerToken: wt2,
@@ -3771,6 +3775,7 @@ describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, 
           workerId: "w-bad-edits",
         });
         const daemon = new WnaWorkerDaemon({
+          projectRepoBarePaths: new Map([[fx.projectId, fx.bareRepoDir]]),
           gateway: new HttpAgentGatewayClient({ baseUrl: fx.gatewayBaseUrl, bearerToken: wt }),
           worktreeBaseDir: fx.worktreeBaseDir,
           outboxDir: fx.outboxDir,
@@ -3815,6 +3820,7 @@ describe("Milestone M5 Acceptance Gate Suite — P0-2 Live E2E, Fault Recovery, 
         workerId: "w-push-fail",
       });
       const daemonPushFail = new WnaWorkerDaemon({
+        projectRepoBarePaths: new Map([[fx.projectId, fx.bareRepoDir]]),
         gateway: new HttpAgentGatewayClient({ baseUrl: fx.gatewayBaseUrl, bearerToken: wtPush }),
         worktreeBaseDir: fx.worktreeBaseDir,
         outboxDir: fx.outboxDir,

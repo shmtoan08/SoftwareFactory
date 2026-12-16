@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { loadAgentRuntimeAdapterFromEnv } from "@software-factory/adapter-sdk";
 import type {
   AgentExecutionResult,
@@ -88,6 +88,8 @@ async function runGitCommandAsync(options: {
 
 export interface WnaWorkerDaemonOptions {
   readonly gateway: AgentGatewayTransportClient;
+  /** Host registrations (project_id -> absolute repo_bare_path), snapshotted at startup. */
+  readonly projectRepoBarePaths: ReadonlyMap<string, string>;
   readonly worktreeBaseDir: string;
   readonly outboxDir: string;
   readonly sandboxBackend?: LinuxCgroupV2SandboxBackend;
@@ -99,7 +101,8 @@ export interface WnaWorkerDaemonOptions {
 export interface WnaLeaseExecutionInput {
   readonly task: TaskRecord;
   readonly lease: TaskLeaseRecord;
-  readonly repoBarePath: string;
+  /** Legacy assertion only. If supplied, must exactly match the host registration. */
+  readonly repoBarePath?: string;
   readonly gitPushToken: string;
   readonly preReceiveUrl?: string;
   readonly adapter?: AgentRuntimeAdapter;
@@ -152,6 +155,7 @@ export interface WnaLeaseExecutionResult {
  */
 export class WnaWorkerDaemon {
   private readonly gateway: AgentGatewayTransportClient;
+  private readonly projectRepoBarePaths: ReadonlyMap<string, string>;
   private readonly worktreeBaseDir: string;
   private readonly outboxDir: string;
   private readonly runtimeAdapter?: AgentRuntimeAdapter;
@@ -161,6 +165,7 @@ export class WnaWorkerDaemon {
 
   constructor(options: WnaWorkerDaemonOptions) {
     this.gateway = options.gateway;
+    this.projectRepoBarePaths = new Map(options.projectRepoBarePaths);
     this.runtimeAdapter = options.runtimeAdapter;
     this.testOnlyEmulator = options.testOnlyEmulator === true;
     this.runtimeEnv = options.env ?? process.env;
@@ -208,7 +213,33 @@ export class WnaWorkerDaemon {
   }
 
   public async executeLease(input: WnaLeaseExecutionInput): Promise<WnaLeaseExecutionResult> {
-    const { task, lease } = input;
+    const { task, lease, repoBarePath: requestedPath } = input;
+    const repoBarePath = this.projectRepoBarePaths.get(lease.project_id);
+    // Reject before creating state or entering finally, which itself runs Git.
+    if (
+      !lease.project_id?.trim() || task.project_id !== lease.project_id || task.task_id !== lease.task_id ||
+      typeof repoBarePath !== "string" || !isAbsolute(repoBarePath) || repoBarePath.includes("\0") ||
+      (requestedPath !== undefined && requestedPath !== repoBarePath)
+    ) {
+      throw new Error("ERR_WNA_REPOSITORY: lease requires the registered project repository");
+    }
+
+    // Pin Git to the host registration even if the parent environment selects another repository.
+    const gitEnv = {
+      PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      HOME: process.env.HOME ?? "/tmp",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_DIR: repoBarePath,
+    };
+    const worktree = (...args: string[]) => execFileSync("git", ["worktree", ...args], {
+      cwd: repoBarePath,
+      env: gitEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 30_000,
+    });
+
     const stagingRef =
       input.stagingRefKind === "staging"
         ? `refs/heads/sf/staging/${task.task_id}/${lease.lease_epoch}`
@@ -275,25 +306,13 @@ export class WnaWorkerDaemon {
       if (existsSync(worktreePath)) {
         rmSync(worktreePath, { recursive: true, force: true });
         try {
-          execFileSync("git", ["worktree", "prune"], {
-            cwd: input.repoBarePath,
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 30_000,
-          });
+          worktree("prune");
         } catch {
           // best-effort prune
         }
       }
 
-      execFileSync(
-        "git",
-        ["worktree", "add", "--detach", worktreePath, task.base_main_commit_hash],
-        {
-          cwd: input.repoBarePath,
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 30_000,
-        }
-      );
+      worktree("add", "--detach", worktreePath, task.base_main_commit_hash);
 
       currentPhase = "task_accepted";
       outbox.enqueueEvent("task.accepted", {
@@ -490,12 +509,10 @@ export class WnaWorkerDaemon {
 
       currentPhase = "staging_push";
       const pushResult = await runGitCommandAsync({
-        args: ["push", input.repoBarePath, `${agentExecution.agentCommitHash}:${stagingRef}`],
+        args: ["push", repoBarePath, `${agentExecution.agentCommitHash}:${stagingRef}`],
         cwd: worktreePath,
         env: {
-          PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-          HOME: process.env.HOME ?? "/tmp",
-          GIT_TERMINAL_PROMPT: "0",
+          ...gitEnv,
           SF_GIT_LEASE_TOKEN: input.gitPushToken,
           ...(input.preReceiveUrl ? { SF_GATEWAY_PRE_RECEIVE_URL: input.preReceiveUrl } : {}),
         },
@@ -633,19 +650,11 @@ export class WnaWorkerDaemon {
         if (invocationContext) await invocationAdapter?.cleanupInvocation?.(invocationContext);
       } catch { /* worktree cleanup must still run if runtime state cleanup fails */ }
       try {
-        execFileSync("git", ["worktree", "remove", "--force", worktreePath], {
-          cwd: input.repoBarePath,
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 30_000,
-        });
+        worktree("remove", "--force", worktreePath);
       } catch {
         rmSync(worktreePath, { recursive: true, force: true });
         try {
-          execFileSync("git", ["worktree", "prune"], {
-            cwd: input.repoBarePath,
-            stdio: ["ignore", "pipe", "pipe"],
-            timeout: 30_000,
-          });
+          worktree("prune");
         } catch {
           // ignore
         }

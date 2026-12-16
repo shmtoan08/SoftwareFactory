@@ -782,6 +782,7 @@ async function runFullStage8ToCasMerge(options: {
     workerId,
   });
   const daemon = new WnaWorkerDaemon({
+    projectRepoBarePaths: new Map([[options.projectId, options.bareRepoDir]]),
     gateway: new HttpAgentGatewayClient({
       baseUrl: options.gatewayBaseUrl,
       bearerToken: workerToken,
