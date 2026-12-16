@@ -23,7 +23,7 @@ async function fixture(store: ControlPlaneStore) {
     await store.createProject({ project_id: projectId, slug: `notes-${projectId}`, name: "Notes", repo_bare_path: "/nonexistent/notes.git", initial_main_commit_hash: SHA });
     await store.addProjectMembership({ project_id: projectId, principal_id: "notes", member_role: "ORG_ADMIN" });
   });
-  const core = new CoreApiService(store); const auth = core.issueAuthContext({ projectId, principalId: "notes", roles: ["ORG_ADMIN"] });
+  const core = new CoreApiService(store, { allowFixtureEvidence: true }); const auth = core.issueAuthContext({ projectId, principalId: "notes", roles: ["ORG_ADMIN"] });
   return { store, core, auth, projectId };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;

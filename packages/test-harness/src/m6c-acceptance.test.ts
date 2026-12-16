@@ -27,7 +27,7 @@ async function fixture(store: ControlPlaneStore = new SoftwareFactoryControlPlan
   });
   const exporter = new InMemoryTelemetryExporter();
   const telemetry = new FactoryTelemetry({ exporters: [exporter] });
-  const core = new CoreApiService(store, { telemetry });
+  const core = new CoreApiService(store, { telemetry, allowFixtureEvidence: true });
   const auth = core.issueAuthContext({ projectId, principalId: "operator", roles: ["ORG_ADMIN"] });
   const dev = core.issueAuthContext({ projectId, principalId: "developer", roles: ["DEVELOPER"] });
   const task = (path = "src/a.ts", dependencies?: readonly string[]) => core.createTask(projectId, auth, {

@@ -106,7 +106,7 @@ function createTestEnvironment(initialNow = new Date("2026-11-10T09:00:00.000Z")
     }
   );
 
-  const coreApi = new CoreApiService(store);
+  const coreApi = new CoreApiService(store, { allowFixtureEvidence: true });
   const issueAuth = (
     projectId: string,
     principalId: string,

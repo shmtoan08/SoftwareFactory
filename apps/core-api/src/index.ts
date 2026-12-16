@@ -402,6 +402,7 @@ export class CoreApiTokenAuthenticator {
  * 8-Field Human Approval, and Atomic CAS Merge + Post-Merge Reconciler.
  */
 export class CoreApiService {
+  readonly #allowFixtureEvidence: boolean;
   private readonly mergeQueueContext = new AsyncLocalStorage<ReadonlySet<string>>();
   private readonly store: ControlPlaneStore;
   public readonly telemetry: FactoryTelemetry;
@@ -423,6 +424,8 @@ export class CoreApiService {
   constructor(
     store: ControlPlaneStore,
     options?: {
+      /** Test fixtures only. Production runtimes must never enable caller-supplied verdicts. */
+      readonly allowFixtureEvidence?: boolean;
       telemetry?: FactoryTelemetry;
       authenticator?: CoreApiTokenAuthenticator;
       authSigningSecret?: string;
@@ -439,6 +442,8 @@ export class CoreApiService {
       env?: NodeJS.ProcessEnv;
     }
   ) {
+    this.#allowFixtureEvidence = options != null &&
+      Object.hasOwn(options, "allowFixtureEvidence") && options.allowFixtureEvidence === true;
     this.store = store;
     this.executionTargetBroker = new ExecutionTargetBroker(store,options?.executionTargets);
     this.productionDeploymentGate = new ProductionDeploymentGate(store, options?.productionDeployment);
@@ -1135,6 +1140,9 @@ export class CoreApiService {
     verificationRun: VerificationRunRecord;
     reviewArtifact: ReviewArtifactRecord;
   }> {
+    if (!this.#allowFixtureEvidence) {
+      throw new PostgresRlsError("42501", "Caller-supplied verification and review verdicts require explicit fixture mode");
+    }
     const verified = await this.authorize(auth, projectId, MUTATION_ROLES);
     return this.store.withRlsTransaction(
       {

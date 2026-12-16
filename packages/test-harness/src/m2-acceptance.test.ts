@@ -135,7 +135,7 @@ function createM2Environment(
     }
   );
 
-  const coreApi = new CoreApiService(store);
+  const coreApi = new CoreApiService(store, { allowFixtureEvidence: true });
   const issueAuth = (
     targetProjectId: string,
     principalId: string,
