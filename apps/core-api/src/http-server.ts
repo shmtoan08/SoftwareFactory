@@ -1,3 +1,5 @@
+import { approvalCenterQuery, validateReviewInput } from "./read-repository.ts";
+export { approvalCenterQuery };
 import { rejectRepositoryHints } from "./write-repository.ts";
 import { ReadProjectionError } from "./project-read-projection.ts";
 import type { AssignExecutionTargetInput } from "./execution-target-broker.ts";
@@ -1532,6 +1534,10 @@ export class CoreApiHttpServer {
           probe_read_only_enforcement?: boolean;
           approval_request_ttl_ms?: number;
         }>(req);
+        // Keep the existing not-found response for requests without a run to review.
+        if (!body?.verification_run_id) throw new PostgresRlsError("23503", "Verification run not found");
+        if (url.searchParams.size) throw new BadRequestHttpError("Review does not accept query parameters");
+        validateReviewInput(body, "http");
         const reviewed = await this.coreApi.runIndependentReview(projectId, auth, {
           ...body,
           task_id: taskId,
@@ -1543,12 +1549,9 @@ export class CoreApiHttpServer {
       }
 
       if (method === "GET" && action === "approval-center") {
-        const repoPath = url.searchParams.get("repo_path") ?? undefined;
-        const gitDir = url.searchParams.get("git_dir") ?? undefined;
         const bundle = await this.coreApi.getApprovalCenterBundle(projectId, auth, {
           task_id: taskId,
-          repo_path: repoPath,
-          git_dir: gitDir,
+          repo_path: approvalCenterQuery(url.searchParams),
         });
         this.sendJson(res, 200, bundle);
         return;
@@ -1995,8 +1998,8 @@ export class HttpCoreApiClient {
     query?: { repo_path?: string; git_dir?: string }
   ): Promise<ApprovalCenterBundle> {
     const qs = new URLSearchParams();
-    if (query?.repo_path) qs.set("repo_path", query.repo_path);
-    if (query?.git_dir) qs.set("git_dir", query.git_dir);
+    if (query?.repo_path !== undefined) qs.set("repo_path", query.repo_path);
+    if (query?.git_dir !== undefined) qs.set("git_dir", query.git_dir);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const res = await this.requestJson<ApprovalCenterBundle>(
       "GET",

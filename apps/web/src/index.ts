@@ -20,6 +20,7 @@ import {
 } from "@software-factory/adapter-sdk";
 import {
   type ApprovalCenterBundle,
+  approvalCenterQuery,
   CORE_API_AUTH_HEADER,
   type CoreApiAuthContext,
   type CoreApiService,
@@ -2420,14 +2421,11 @@ export class WebApprovalConsoleHttpServer {
       if (method === "GET" && centerMatch?.[1] && centerMatch?.[2]) {
         const projectId = decodeURIComponent(centerMatch[1]);
         const taskId = decodeURIComponent(centerMatch[2]);
-        const repoPath = url.searchParams.get("repo_path") ?? undefined;
-        const gitDir = url.searchParams.get("git_dir") ?? undefined;
         const bundle = await this.controller.loadApprovalCenterBundle({
           auth,
           projectId,
           taskId,
-          repoPath,
-          gitDir,
+          repoPath: approvalCenterQuery(url.searchParams, true),
         });
         const format = url.searchParams.get("format") ?? "html";
         if (format === "json") {

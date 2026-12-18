@@ -19,6 +19,8 @@ import {
 } from "@software-factory/shared-types";
 import {
   type TaskContractSpec,
+  codeImportGitEnvironment,
+  gitDirectoryAt,
   evaluatePathPolicyPrecedence,
   matchesAnyGlob,
 } from "@software-factory/task-contract";
@@ -893,6 +895,40 @@ export function analyzeTier3AgentTests(options: {
   };
 }
 
+// Keep the existing FAILED session audit for firewall violations. All other
+// extensions are invalid input and must be rejected before session issuance.
+export function checkExtraReviewContext(context: unknown): ReviewerContextLeakError | undefined {
+  if (context === undefined) return;
+  try {
+    assertNoForbiddenContextKeys(context);
+  } catch (error) {
+    if (error instanceof ReviewerContextLeakError) return error;
+    throw error;
+  }
+  throw new ReviewerContextLeakError("ERR_REVIEWER_CONTEXT_LEAK: Extra review context is forbidden");
+}
+
+/** Both review surfaces require a real diff between the same two commits. */
+export function readReviewDiff(input: Pick<IndependentReviewRequest,
+  "repoPath" | "gitDir" | "baseMainCommitHash" | "mergeCandidateHash">) {
+  const { repoPath, baseMainCommitHash, mergeCandidateHash } = input;
+  if (!repoPath) throw new Error("Review repository unavailable");
+  const gitDir = gitDirectoryAt(repoPath);
+  if (input.gitDir !== undefined && input.gitDir !== gitDir) throw new Error("Review repository mismatch");
+  const env = { ...codeImportGitEnvironment(), GIT_DIR: gitDir, GIT_NO_LAZY_FETCH: "1" };
+  const diff = (...options: string[]) => execFileSync("git", [
+    "diff", "--no-ext-diff", "--no-textconv", ...options, baseMainCommitHash, mergeCandidateHash, "--",
+  ], {
+    cwd: repoPath, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15_000,
+  });
+  try {
+    const changedFiles = diff("--name-only", "-z").split("\0").filter(Boolean);
+    return { changedFiles, diffText: diff("--unified=3") };
+  } catch {
+    throw new Error("Review diff unavailable");
+  }
+}
+
 /**
  * 3D Independent Reviewer Service (`MVP-SPEC-04` §3):
  * - Dimension 1 (Identity): Runs only with `ROLE_REVIEWER_READONLY` credentials.
@@ -912,53 +948,6 @@ export class IndependentReviewerService {
   }) {
     this.defaultSnapshotStore = options?.snapshotStore;
     this.defaultSandboxBackend = options?.sandboxBackend ?? new LinuxCgroupV2SandboxBackend();
-  }
-
-  private computeCandidateDiffFromGit(input: IndependentReviewRequest): {
-    diffText: string;
-    changedFiles: string[];
-  } {
-    if (!input.repoPath || !existsSync(input.repoPath)) {
-      return {
-        diffText: `(synthetic diff for ${input.baseMainCommitHash}..${input.mergeCandidateHash})`,
-        changedFiles: [...(input.tier3TestFiles ?? [])],
-      };
-    }
-
-    const gitEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...(input.gitDir ? { GIT_DIR: input.gitDir } : {}),
-    };
-    const nameOut = execFileSync(
-      "git",
-      ["diff", "--name-only", input.baseMainCommitHash, input.mergeCandidateHash],
-      {
-        cwd: input.repoPath,
-        env: gitEnv,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 15_000,
-      }
-    );
-    const changedFiles = nameOut
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .sort();
-
-    const diffText = execFileSync(
-      "git",
-      ["diff", "--unified=3", input.baseMainCommitHash, input.mergeCandidateHash],
-      {
-        cwd: input.repoPath,
-        env: gitEnv,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 15_000,
-      }
-    );
-
-    return { diffText, changedFiles };
   }
 
   public async executeIndependentReview(
@@ -1119,7 +1108,8 @@ export class IndependentReviewerService {
       }
 
       // 6. Generate real git diff <B_base>..<C_candidate> and enforce TaskContract path policy
-      const { diffText, changedFiles } = this.computeCandidateDiffFromGit(request);
+      const { diffText, changedFiles } = readReviewDiff(request);
+      changedFiles.sort();
       for (const filePath of changedFiles) {
         const verdict = evaluatePathPolicyPrecedence(filePath, request.taskContract);
         if (!verdict.allowed) {

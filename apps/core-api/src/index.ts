@@ -1,3 +1,4 @@
+import { readReviewHead, reviewRepository, validateReviewInput } from "./read-repository.ts";
 import { candidateRepository, rejectRepositoryHints } from "./write-repository.ts";
 import { encodePendingApprovalsPage, PendingApprovalsCursorCodec } from "./pending-approvals-read-projection.ts";
 import type { PendingApprovalBoundary } from "@software-factory/database";
@@ -111,6 +112,8 @@ import {
   type IndependentReviewEvaluator,
   type IndependentReviewExecutionResult,
   IndependentReviewerService,
+  checkExtraReviewContext,
+  readReviewDiff,
 } from "@software-factory/reviewer";
 import type {
   AgentGatewayService,
@@ -1780,7 +1783,9 @@ export class CoreApiService {
   }> {
     const verified = await this.authorize(auth, projectId, MUTATION_ROLES);
 
-    const { task, candidate, verificationRun, project } = await this.store.withRlsTransaction(
+    validateReviewInput(input, "service");
+    const contextLeak = checkExtraReviewContext(input.extra_forbidden_context);
+    const { task, candidate, verificationRun, repository } = await this.store.withRlsTransaction(
       {
         currentProjectId: projectId,
         currentPrincipalId: verified.principalId,
@@ -1811,7 +1816,9 @@ export class CoreApiService {
             `MergeCandidate ${mc.merge_candidate_id} is missing snapshot_path/snapshot_sha256 required for 3D Independent Review`
           );
         }
-        return { project: p, task: t, candidate: mc, verificationRun: vr };
+        const repository = reviewRepository(p.repo_bare_path, input);
+        if (!contextLeak) readReviewHead(repository, mc);
+        return { repository, task: t, candidate: mc, verificationRun: vr };
       }
     );
 
@@ -1879,14 +1886,11 @@ export class CoreApiService {
         })
     );
 
-    const effectiveRepoPath =
-      input.repo_path ??
-      (this.isRealGitRepoOnDisk(project.repo_bare_path, input.git_dir)
-        ? project.repo_bare_path
-        : undefined);
     const reviewStartMs = Date.now();
     let executionResult: IndependentReviewExecutionResult;
     try {
+      // Preserve the FAILED session audit without exposing any extra context to the reviewer.
+      if (contextLeak) throw contextLeak;
       executionResult = await reviewerService.executeIndependentReview({
         reviewSessionId: startedSession.review_session_id,
         projectId,
@@ -1908,14 +1912,13 @@ export class CoreApiService {
           model: issuedCredential.claims.reviewerModel,
           role: issuedCredential.claims.role,
         },
-        repoPath: effectiveRepoPath,
-        gitDir: input.git_dir,
+        repoPath: repository.repoPath,
+        gitDir: repository.gitDir,
         tier3TestFiles: input.tier3_test_files,
         snapshotStore,
         sandboxBackend: reviewerSandbox,
         evaluator: input.evaluator,
         probeReadOnlyEnforcement: input.probe_read_only_enforcement,
-        ...(input.extra_forbidden_context ?? {}),
       });
     } catch (err) {
       await this.store.withRlsTransaction(
@@ -2233,6 +2236,9 @@ export class CoreApiService {
     }
   ): Promise<ApprovalCenterBundle> {
     const verified = await this.authorize(auth, projectId, APPROVAL_ROLES);
+    if (Object.keys(input).some(key => !["task_id", "repo_path", "git_dir"].includes(key))) {
+      throw new PostgresRlsError("42501", "Unexpected approval center fields");
+    }
     return this.store.withRlsTransaction(
       {
         currentProjectId: projectId,
@@ -2300,11 +2306,8 @@ export class CoreApiService {
             : undefined) ??
           (imports.length > 0 ? imports[imports.length - 1]! : null);
 
-        const effectiveRepo = input.repo_path ?? project.repo_bare_path;
-        const hasRealRepo = this.isRealGitRepoOnDisk(effectiveRepo, input.git_dir);
-        const liveMainCommitHash = hasRealRepo
-          ? this.createRealGitCasBridge(effectiveRepo, input.git_dir).getCurrentMainHead()
-          : await this.store.getMainRefCommitHash(projectId);
+        const repository = reviewRepository(project.repo_bare_path, input);
+        const liveMainCommitHash = readReviewHead(repository, activeCandidate);
 
         const fullLineage =
           (await this.store.getCandidateBoundLineage(task.task_id, liveMainCommitHash)) ?? undefined;
@@ -2323,53 +2326,13 @@ export class CoreApiService {
         const remainingTtlMs = expiresAtMs !== null ? expiresAtMs - nowMs : null;
         const isExpiredAtNow = remainingTtlMs !== null ? remainingTtlMs <= 0 : false;
 
-        let changedFiles: string[] = [];
-        let diffText = "";
-        if (hasRealRepo && activeCandidate) {
-          const gitEnv: NodeJS.ProcessEnv = {
-            ...process.env,
-            ...(input.git_dir ? { GIT_DIR: input.git_dir } : {}),
-          };
-          try {
-            changedFiles = execFileSync(
-              "git",
-              [
-                "diff",
-                "--name-only",
-                activeCandidate.base_main_commit_hash,
-                activeCandidate.merge_candidate_hash,
-              ],
-              {
-                cwd: effectiveRepo,
-                env: gitEnv,
-                encoding: "utf8",
-                stdio: ["ignore", "pipe", "pipe"],
-                timeout: 10_000,
-              }
-            )
-              .split("\n")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            diffText = execFileSync(
-              "git",
-              [
-                "diff",
-                "--unified=3",
-                activeCandidate.base_main_commit_hash,
-                activeCandidate.merge_candidate_hash,
-              ],
-              {
-                cwd: effectiveRepo,
-                env: gitEnv,
-                encoding: "utf8",
-                stdio: ["ignore", "pipe", "pipe"],
-                timeout: 10_000,
-              }
-            );
-          } catch {
-            diffText = `(diff unavailable for ${activeCandidate.base_main_commit_hash}..${activeCandidate.merge_candidate_hash})`;
-          }
-        }
+        const diffSummary = activeCandidate
+          ? readReviewDiff({
+              ...repository,
+              baseMainCommitHash: activeCandidate.base_main_commit_hash,
+              mergeCandidateHash: activeCandidate.merge_candidate_hash,
+            })
+          : { changedFiles: [], diffText: "" };
 
         const eightFieldLockPayload =
           activeCandidate && latestVerificationRun && latestReviewArtifact
@@ -2407,10 +2370,7 @@ export class CoreApiService {
           staleBaseDetected,
           isExpiredAtNow,
           remainingTtlMs,
-          diffSummary: {
-            changedFiles,
-            diffText,
-          },
+          diffSummary,
           eightFieldLockPayload,
           candidateLineage: {
             mainHeadCommitHash: liveMainCommitHash,

@@ -1,9 +1,9 @@
 import { assertNoGit, repositoryTestStore } from "./git-write-fixture.ts";
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { symlinkSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, readdirSync, lstatSync, copyFileSync, existsSync } from "node:fs";
+import { renameSync, symlinkSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, readdirSync, lstatSync, copyFileSync, existsSync } from "node:fs";
 import { delimiter, join, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { CodexCliAdapter, loadAgentRuntimeAdapterFromEnv, type AgentTaskContext } from "@software-factory/adapter-sdk";
@@ -15,7 +15,7 @@ import { AgentGatewayService, AgentGatewayHttpServer, EphemeralGitPushTokenServi
 import { WnaWorkerDaemon, LocalOutboxBuffer, LinuxCgroupV2SandboxBackend } from "@software-factory/wna";
 import { buildRealGitMergeCandidate, Docker3TierVerifier, ImmutableSourceSnapshotStore } from "@software-factory/verifier";
 import { computeDirectorySha256, type TaskLeaseRecord } from "@software-factory/shared-types";
-import { WebApprovalConsoleController } from "../../../apps/web/src/index.ts";
+import { WebApprovalConsoleController, WebApprovalConsoleHttpServer } from "../../../apps/web/src/index.ts";
 
 const CHANGED = "export function add(a, b) { return a + b; }\n";
 const AGENT_TEST = 'import assert from "node:assert/strict"; import { add } from "../src/calculator.mjs"; assert.equal(add(2, 3), 5);\n';
@@ -695,4 +695,200 @@ it("U-0.5-c: WNA uses its startup registration through push and cleanup without 
     assert.equal(git(f.repo, ["worktree", "list", "--porcelain"]).includes(worktree), false);
     assert.equal((await f.core.getTask(f.projectId, f.auth, task.task_id))?.status, "BuildingMergeCandidate");
   } finally { await http.close(); f.cleanup(); }
+});
+
+// Keep a real PASS run and immutable snapshot so the read checks cannot pass
+// just because the task lacks a candidate or the reviewer could not run.
+async function reviewReadFixture(t: TestContext, candidateOnlyInB = false) {
+  const f = await fixture(repositoryTestStore(t));
+  t.after(() => f.cleanup());
+  const { task, lease } = await f.taskLease();
+  const taskId = task.task_id;
+  const outbox = new LocalOutboxBuffer({
+    projectId: f.projectId, taskId, attemptNo: lease.attempt_no, leaseId: lease.lease_id,
+    leaseEpoch: lease.lease_epoch, workerId: lease.worker_id, sandboxBackend: new LinuxCgroupV2SandboxBackend(),
+    outboxDir: join(f.root, "outbox"),
+  });
+  outbox.enqueueEvent("task.accepted", {});
+  outbox.enqueueEvent("task.started", {});
+  await outbox.sendOrReplay(f.gateway);
+  const receipt = await submit(f, lease, { kind: "artifact", files: [
+    { action: "write", path: "src/calculator.mjs", content_base64: B64(CHANGED) },
+    { action: "write", path: "test/agent.test.mjs", content_base64: B64(AGENT_TEST) },
+    ...(candidateOnlyInB ? [{ action: "write" as const, path: "src/private-b.txt", content_base64: B64("B_ONLY_CONTENT\n") }] : []),
+  ] });
+  outbox.enqueueEvent("task.completed", { agent_commit_hash: receipt.agent_commit_hash,
+    verified_tree_hash: receipt.verified_tree_hash, staging_ref: receipt.staging_ref });
+  await outbox.sendOrReplay(f.gateway);
+  const verified = await f.core.buildAndVerifyMergeCandidateFromGit(f.projectId, f.auth, {
+    task_id: taskId, lease_id: lease.lease_id, lease_epoch: lease.lease_epoch, staging_ref: receipt.staging_ref,
+    agent_commit_hash: receipt.agent_commit_hash, trusted_acceptance_dir: f.trusted,
+    verifier: new Docker3TierVerifier({ snapshotStore: f.snapshots }), execution_mode: "subprocess", network_disabled: true,
+    tier1_command: { command: process.execPath, args: [join(f.trusted, "acceptance.test.mjs")] },
+    tier2_command: { command: process.execPath, args: ["tests/protected/baseline.test.mjs"] },
+    tier3_command: { command: process.execPath, args: ["test/agent.test.mjs"] }, tier3_test_files: ["test/agent.test.mjs"],
+  });
+  assert.ok(verified.ok);
+  assert.equal(verified.finalRun.verdict, "PASS");
+
+  const other = join(f.root, "other.git");
+  if (candidateOnlyInB) {
+    // Simulate a stale candidate at A. Only B can serve the marked diff.
+    renameSync(f.repo, other);
+    git(f.root, ["clone", "--bare", f.work, f.repo]);
+    const hash = verified.mergeCandidate.merge_candidate_hash;
+    assert.throws(() => git(f.repo, ["cat-file", "-e", hash]));
+    const diff = git(other, ["diff", f.base, hash]);
+    assert.match(diff, /private-b\.txt/);
+    assert.match(diff, /B_ONLY_CONTENT/);
+  } else {
+    git(f.root, ["clone", "--bare", f.work, other]);
+  }
+  const projectB = randomUUID();
+  await f.store.withRlsTransaction({ currentRole: "system_admin_role", currentPrincipalId: "bootstrap" }, () =>
+    f.store.createProject({ project_id: projectB, slug: `other-${projectB}`, name: "B",
+      repo_bare_path: other, initial_main_commit_hash: f.base }));
+  const core = new CoreApiHttpServer({ coreApi: f.core, defaultAgentGateway: f.gateway });
+  const web = new WebApprovalConsoleHttpServer({ coreApi: f.core });
+  const api = (await core.start()).baseUrl + "/api/v1";
+  t.after(() => core.stop());
+  const consoleUrl = (await web.start()).baseUrl;
+  t.after(() => web.stop());
+  const headers = { [CORE_API_AUTH_HEADER]: encodeCoreApiAuthHeader(f.auth), "Content-Type": "application/json" };
+  const reviewInput = {
+    merge_candidate_id: verified.mergeCandidate.merge_candidate_id, verification_run_id: verified.finalRun.verification_run_id,
+    reviewer_principal_id: "reviewer", reviewer_agent_profile_id: "reviewer-profile",
+    reviewer_provider: "google", reviewer_model: "test-reviewer", writer_provider: "openai", writer_model: "test-coder",
+    developer_principal_id: "coder", developer_session_id: "coder-session", developer_credential_id: "coder-credential",
+    developer_agent_profile_id: "coder-profile", tier3_test_files: ["test/agent.test.mjs"],
+  };
+  const taskUrl = (base: string, project: string) => `${base}/projects/${project}/tasks/${taskId}`;
+  const center = (format: string, query: string, project = f.projectId) =>
+    fetch(taskUrl(format === "core" ? api : consoleUrl, project) + "/approval-center?" +
+      (format === "core" ? "" : `format=${format}&`) + query, { headers });
+  const review = (extra: object, project = f.projectId, query = "") =>
+    fetch(taskUrl(api, project) + "/review" + query, { method: "POST", headers, body: JSON.stringify({ ...reviewInput, ...extra }) });
+  const noEvidence = () => f.store.withRlsTransaction(scope(f.projectId), async () => {
+    assert.deepEqual(await f.store.listReviewSessionsForTask(taskId), []);
+    assert.deepEqual(await f.store.listReviewArtifactsForTask(taskId), []);
+    assert.equal((await f.store.getTaskById(taskId))?.status, "UnderIndependentReview");
+  });
+  return { f, taskId, projectB, other, reviewInput, center, review, noEvidence };
+}
+
+async function deniedRead(request: Promise<Response>) {
+  const response = await request;
+  const body = await response.text();
+  assert.equal(/private-b\.txt|B_ONLY_CONTENT|synthetic diff/.test(body), false, "foreign or synthetic diff in response");
+  assert.ok([400, 403].includes(response.status), `expected rejection, got ${response.status} from ${response.url}`);
+}
+
+it("U-1a: Core and Web must not return a marked diff available only in B", async (t) => {
+  const { other, center, review, noEvidence } = await reviewReadFixture(t, true);
+  for (const format of ["core", "html", "md", "json"]) {
+    await t.test(format, () => deniedRead(center(format, new URLSearchParams({ repo_path: other }).toString())));
+  }
+  await t.test("POST review", () => deniedRead(review({ repo_path: other })));
+  await noEvidence();
+  // Even without a hint, Git must not search B's object directory.
+  const old = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = join(other, "objects");
+  try {
+    await deniedRead(center("core", ""));
+    await deniedRead(review({}));
+  } finally {
+    if (old === undefined) delete process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    else process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = old;
+  }
+  await noEvidence();
+});
+
+it("U-1a: deny hints, aliases, nested overrides, wrong scope and missing registration before Git or a session", async (t) => {
+  const { f, taskId, projectB, other, center, review, reviewInput, noEvidence } = await reviewReadFixture(t);
+  const alias = join(f.root, "alias");
+  symlinkSync(f.repo, alias, "dir");
+  const child = join(other, "subdir");
+  mkdirSync(child);
+  const redirected = join(f.root, "redirected");
+  mkdirSync(redirected);
+  symlinkSync(other, join(redirected, ".git"), "dir");
+  const project = await f.store.withRlsTransaction(scope(f.projectId), () => f.store.getProjectById(f.projectId));
+  const gateway = t.mock.method(f.gateway, "issueReviewerSessionCredential");
+  await assertNoGit(f.root, async () => {
+    for (const fields of [
+      { repo_path: other }, { git_dir: other }, { repo_path: other, git_dir: other },
+      { repo_path: f.repo, git_dir: other }, { git_dir: f.repo }, { repo_path: alias },
+      { repo_path: `${other}/../target.git` }, { repo_path: f.repo + "/" }, { repo_path: "" },
+      { repoPath: other }, { "extra_forbidden_context[gitDir]": other },
+    ]) {
+      const query = new URLSearchParams(Object.entries(fields)).toString();
+      for (const format of ["core", "html", "md", "json"]) await deniedRead(center(format, query));
+      await deniedRead(review(fields));
+    }
+    for (const format of ["core", "html", "md", "json"]) {
+      await deniedRead(center(format, `repo_path=${f.repo}&repo_path=${other}`));
+      await deniedRead(center(format, "", projectB));
+    }
+    await deniedRead(review({}, projectB));
+    await deniedRead(review({}, f.projectId, "?git_dir=" + other));
+    for (const fields of [
+      { repo_path: null }, { repo_path: { path: other } }, { tier3_test_files: [{ repoPath: other }] },
+      { tier3_test_files: ["../other.git/config"] }, { reviewer_service: {} }, { sandbox_backend: {} },
+      { extra_forbidden_context: { repoPath: other, gitDir: other } },
+      { extra_forbidden_context: { nested: { repo_path: other } } },
+    ]) await deniedRead(review(fields));
+    for (const context of [{ gitDir: other }, { repoPath: other }, { mergeCandidateHash: f.base }, { nested: { gitDir: other } }]) {
+      await assert.rejects(f.core.runIndependentReview(f.projectId, f.auth, {
+        ...reviewInput, task_id: taskId, agent_gateway: f.gateway, extra_forbidden_context: context,
+      }), { name: "ReviewerContextLeakError" });
+    }
+    await assert.rejects(f.core.getApprovalCenterBundle(f.projectId, f.auth, {
+      task_id: taskId, repo_path: other,
+    }), /registered project repository/);
+    await assert.rejects(f.core.runIndependentReview(f.projectId, f.auth, {
+      ...reviewInput, task_id: taskId, agent_gateway: f.gateway, git_dir: other,
+    }), /registered project repository/);
+    for (const registered of ["", "  ", join(f.root, "missing"), f.root, child, redirected, alias, `${other}/../target.git`]) {
+      const changed = t.mock.method(f.store, "getProjectById", () => ({ ...project, repo_bare_path: registered }));
+      try {
+        await deniedRead(center("core", ""));
+        await deniedRead(center("html", "repo_path=" + f.repo));
+        await deniedRead(review({}));
+        await deniedRead(review({ repo_path: f.repo }));
+      } finally { changed.mock.restore(); }
+    }
+  });
+  assert.equal(gateway.mock.callCount(), 0);
+  await noEvidence();
+});
+
+it("U-1a: a valid candidate uses A without hints despite ambient Git overrides", async (t) => {
+  const { f, other, center, review } = await reviewReadFixture(t);
+  const overrides = { GIT_DIR: other, GIT_COMMON_DIR: other, GIT_OBJECT_DIRECTORY: join(other, "objects"),
+    GIT_EXTERNAL_DIFF: "false", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "diff.external", GIT_CONFIG_VALUE_0: "false" };
+  const before = { ...process.env };
+  Object.assign(process.env, overrides);
+  try {
+    for (const format of ["core", "html", "md", "json"]) {
+      const response = await center(format, "");
+      assert.equal(response.status, 200);
+      const text = await response.text();
+      assert.match(text, /src\/calculator\.mjs/);
+      if (format !== "md") assert.match(text, /return a \+ b/); // Markdown lists filenames only.
+    }
+    const result = await review({});
+    assert.equal(result.status, 200);
+    const { executionResult, reviewArtifact } = await result.json() as {
+      executionResult: { diffText: string; changedFiles: string[] }; reviewArtifact: { verdict: string };
+    };
+    assert.ok(executionResult.changedFiles.includes("src/calculator.mjs"));
+    assert.match(executionResult.diffText, /return a \+ b/);
+    assert.equal(reviewArtifact.verdict, "PASS");
+    assert.equal((await center("core", "repo_path=" + f.repo)).status, 200);
+  } finally {
+    for (const key of Object.keys(overrides)) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+  }
 });
